@@ -160,6 +160,7 @@ Read-only methods that describe the network itself. They need `allowNetworkInfo`
 - `getDrives()`: one entry per ME Drive and ME Chest (add-on drives such as the Extended Drive too). Fields: `name` (the drive's custom name if it has been renamed, else the block's name), `id` (the block's registry id), `displayName` (the block's name), `position` (`{x, y, z}`, left out when the server sets `exposeDrivePositions = false`), `cellCount` (the number of cell slots, not the number of cells installed), `powered`, `totalBytes` and `usedBytes`, and `cells`, a list of the cells in it. The byte totals of a drive add up its basic cells whatever their key type, so an item cell and a fluid cell are mixed in one number, and they include a drive that is not powered; the storage methods below count powered drives only and split by key type.
 - `getCells()`: the same cell entries as one flat list. Each also has the drive's `position` (when allowed) and `powered`.
 - A cell entry has `slot` (1-based), `item` (the cell item's id), `state` (`EMPTY`, `NOT_EMPTY`, `TYPES_FULL` or `FULL`; empty slots are not listed) and, when AE2 returns the cell's inventory, `idleDrain` (AE/t). For basic cells (AE2's own item and fluid cells and add-ons built on the same API) it also has `type` (`"item"`, `"fluid"` or the key type id), `keyType` (the key type id), `bytes` and `totalBytes` (the same number), `bytesPerType` and `totalTypes`, and, when the inventory is available, `usedBytes` and `usedTypes`. So `idleDrain`, `usedBytes` and `usedTypes` can be absent. Cells that are not basic cells (creative cells, some add-on cells) have only `slot`, `item`, `state` and `idleDrain`, because AE2 gives no capacity for them. A cell that throws while being read (a broken add-on cell) has just `slot`, `item` and `state` plus `error`, a short message, and is left out of the storage totals; the other cells are not affected.
+- `getCellContents(drive, slot)`: what one cell holds, as a list of entries like `getItems` gives (`name`, `displayName`, `count`, `type`, `keyType`...). `drive` and `slot` work as for `importItemToCell` below (a position or the drive's custom name, and the 1-based slot). It reads the cell itself, so it also answers for a drive that is not powered. Returns `nil` with `DRIVE_NOT_FOUND`, `DRIVE_NOT_UNIQUE` or `CELL_NOT_FOUND` (an empty slot), or `ERROR: ...` for a cell that throws while being read.
 - `getStorageInfo()`: `items`, `fluids` and `other`, each of `items` and `fluids` being `{total, used, available}` in bytes. `other` has the same table for every other key type that has a cell, keyed by key type id. One scan produces all of it.
 - `getTotalItemStorage()`, `getUsedItemStorage()`, `getAvailableItemStorage()`, `getTotalFluidStorage()`, `getUsedFluidStorage()`, `getAvailableFluidStorage()`: the same numbers one at a time, summed over the basic cells of that key type in powered drives and chests. Available is total minus used. The result of a scan is kept for the rest of the game tick, so a script that calls several of these (or `getStorageInfo`) in one go scans once. Use `getStorageInfo` if you want the numbers from one scan guaranteed to agree.
 - `getChannelInfo()`: `channelMode` (`"INFINITE"`, `"DEFAULT"`, `"X2"`, `"X3"` or `"X4"`), `usedChannels`, `isBooting` and `controllerState` (`"NO_CONTROLLER"`, `"CONTROLLER_ONLINE"` or `"CONTROLLER_CONFLICT"`). Unlike most methods this also answers while the node is not active, so `isBooting` can be true while the network is starting; it still returns `NOT_CONNECTED` before the grid itself has booted. With two controllers (`CONTROLLER_CONFLICT`) the network is not active, so this is the way to see that state. There is no `maxChannels`: AE2 only has a per-cable and per-device limit, no network-wide one.
@@ -194,7 +195,8 @@ Used bytes are worked out as AE2 does for basic cells: `usedTypes * bytesPerType
   - the drive's `position`, `{x = ..., y = ..., z = ...}`, as `getDrives` and `getCells` return it. Not accepted when the server sets `exposeDrivePositions = false` (an error). On a network that spans dimensions, two drives at the same coordinates return `0, "DRIVE_NOT_UNIQUE"`
   - the drive's custom name (rename it in an anvil or with a name press). A drive that has not been renamed has no custom name: its `name` in `getDrives` is just the block's name (`"ME Drive"`), which does not work here, so rename it or use its position. A name that more than one drive on the network carries returns `0, "DRIVE_NOT_UNIQUE"`
 - The cell's own partition and its type and byte limits still apply, so a cell partitioned to iron takes only iron, and a full cell takes nothing (the call returns what fitted). These methods never spill into other drives: what doesn't fit stays in the source.
-- Besides `NOT_CONNECTED` and `INVENTORY_NOT_FOUND`, they return `0` with `DRIVE_NOT_FOUND`, `DRIVE_NOT_UNIQUE`, `DRIVE_UNPOWERED` or `CELL_NOT_FOUND` (an empty slot, or a drive with no cells). They need `allowImport` and `allowDirectImport`.
+- `moveBetweenCells(filter, fromDrive, fromSlot, toDrive, toSlot)`: moves what matches the filter from one cell straight into another, inside the network, and returns the amount moved. The filter needs a name, tag or displayName; with no `count` it moves everything that matches and fits. Drives and slots are given as above, and the two cells can be in the same drive. The destination's partition and limits apply; whatever does not fit stays in the source cell. Returns `0` with `DRIVE_NOT_FOUND`, `DRIVE_NOT_UNIQUE`, `DRIVE_UNPOWERED` (either drive) or `CELL_NOT_FOUND`. Naming the same cell twice is an error. Needs `allowCellMove`.
+- Besides `NOT_CONNECTED` and `INVENTORY_NOT_FOUND`, the import methods return `0` with `DRIVE_NOT_FOUND`, `DRIVE_NOT_UNIQUE`, `DRIVE_UNPOWERED` or `CELL_NOT_FOUND` (an empty slot, or a drive with no cells). They need `allowImport` and `allowDirectImport`.
 
   ```lua
   local me = peripheral.find("me_bridge")
@@ -205,12 +207,26 @@ Used bytes are worked out as AE2 does for basic cells: `usedTypes * bytesPerType
   print(me.importItemToDrive({}, "up", {x = 10, y = 64, z = -3}))
   ```
 
+## Example: storage dashboard and defrag
+
+[`examples/me_dashboard.lua`](examples/me_dashboard.lua) puts the network's storage on an advanced monitor: for items, fluids and any add-on storage type, bytes used out of total and types used out of total, a map of every drive with each cell coloured by how full it is, and a graph of usage over time. A 3 wide by 2 tall monitor (57 x 24 characters at text scale 0.5) fits all of it; a bigger one shows more drives and a longer graph.
+
+It also defrags: every 5 minutes, or when you touch the bottom line of the monitor, it looks for resources stored in more than one cell and gathers each into as few cells as possible with `moveBetweenCells`. Every cell that holds a type pays that cell's bytes-per-type for it, so this frees bytes and type slots. A run makes at most 64 moves.
+
+Settings (sides, refresh, defrag interval, defrag on or off) are at the top of the file. Defrag needs `exposeDrivePositions = true` on the server, because it names cells by their drive's position.
+
+On the computer:
+
+```
+wget https://raw.githubusercontent.com/ValgulNecron/applied-computercraft/main/examples/me_dashboard.lua startup.lua
+```
+
 ## Coming from Advanced Peripherals
 
 The Lua API is modelled on Advanced Peripherals' ME Bridge, and method names and argument order match where the two overlap. Porting a script is usually a small edit, but it isn't a drop-in replacement:
 
 - The crafting event is `me_crafting` (AP uses `ae_crafting`). `craftItem` returns a number, not a job object.
-- `getResources` and `getResource` have no Advanced Peripherals counterpart, and neither do the import methods that target one drive or cell (`importItemToDrive`, `importItemToCell` and the fluid versions).
+- `getResources` and `getResource` have no Advanced Peripherals counterpart, and neither do `getCellContents`, `moveBetweenCells` and the import methods that target one drive or cell (`importItemToDrive`, `importItemToCell` and the fluid versions).
 - Unnamed crafting CPUs are reported as `CPU #n` here, where AP reports `Unnamed`.
 - AP filters accept `type = "chemical"` and error on unknown types. Here `type` is `"item"`, `"fluid"` or a key type id (for example the id of a chemical add-on's key type), and unknown values just match nothing.
 - There are no `fingerprint` or `components` filters, and entries have no `tags`, `fingerprint` or `components` fields.
@@ -234,9 +250,10 @@ This mod shares no code with Advanced Peripherals and isn't affiliated with it.
 | `enabled` | true | master switch |
 | `allowExport`, `allowImport`, `allowCrafting`, `allowCancel` | true | turn single features off |
 | `allowDirectImport` | true | turns off `importItemToDrive`, `importFluidToDrive`, `importItemToCell` and `importFluidToCell`; they also need `allowImport` |
+| `allowCellMove` | true | turns off `moveBetweenCells` |
 | `allowOnCables` | true | set false so only full AE2 blocks work, not cables and parts |
 | `allowFluxControl` | true | turns off `setFluxMode` and `setFluxFastMode`; `getFluxMode` is read-only and stays on |
-| `allowNetworkInfo` | true | turns off `getDrives`, `getCells`, `getStorageInfo` and the storage capacity methods, `getChannelInfo`, `getDevices`, `getPatterns`, `getPatternCapacity` and `getPendingRequests` |
+| `allowNetworkInfo` | true | turns off `getDrives`, `getCells`, `getCellContents`, `getStorageInfo` and the storage capacity methods, `getChannelInfo`, `getDevices`, `getPatterns`, `getPatternCapacity` and `getPendingRequests` |
 | `exposeDrivePositions` | true | set false to leave the `position` out of `getDrives` and `getCells` |
 | `maxPendingCraftsPerComputer` | 8 | |
 

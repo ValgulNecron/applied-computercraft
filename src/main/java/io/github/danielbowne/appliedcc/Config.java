@@ -10,6 +10,7 @@ final class Config {
     static final ModConfigSpec.BooleanValue ALLOW_EXPORT;
     static final ModConfigSpec.BooleanValue ALLOW_IMPORT;
     static final ModConfigSpec.BooleanValue ALLOW_DIRECT_IMPORT;
+    static final ModConfigSpec.BooleanValue ALLOW_CELL_MOVE;
     static final ModConfigSpec.BooleanValue ALLOW_CRAFTING;
     static final ModConfigSpec.BooleanValue ALLOW_CANCEL;
     static final ModConfigSpec.BooleanValue ALLOW_ON_CABLES;
@@ -29,6 +30,8 @@ final class Config {
         ALLOW_DIRECT_IMPORT = b.comment("Allow importItemToDrive/importFluidToDrive and importItemToCell/importFluidToCell",
                         "(moving things into one chosen drive or cell, past the network's priorities). Needs allowImport too.")
                 .define("allowDirectImport", true);
+        ALLOW_CELL_MOVE = b.comment("Allow moveBetweenCells (moving things from one cell straight into another, inside the network).")
+                .define("allowCellMove", true);
         ALLOW_CRAFTING = b.comment("Allow craftItem/craftFluid.")
                 .define("allowCrafting", true);
         ALLOW_CANCEL = b.comment("Allow cancelCraftingTasks.")
@@ -38,7 +41,7 @@ final class Config {
                         "which makes it harder to tap someone else's network from a cable.")
                 .define("allowOnCables", true);
         ALLOW_NETWORK_INFO = b.comment("Allow the read-only network inspection methods: getDrives, getCells, the storage capacity",
-                        "methods, getChannelInfo, getDevices, getPatterns, getPatternCapacity and getPendingRequests.")
+                        "methods, getCellContents, getChannelInfo, getDevices, getPatterns, getPatternCapacity and getPendingRequests.")
                 .define("allowNetworkInfo", true);
         ALLOW_FLUX_CONTROL = b.comment("Allow setFluxMode and setFluxFastMode (changing the IO mode of an Applied Flux Flux Accessor).",
                         "getFluxMode only reads it and is not affected.",

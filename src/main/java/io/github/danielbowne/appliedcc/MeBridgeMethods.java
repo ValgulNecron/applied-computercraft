@@ -19,6 +19,7 @@ import appeng.api.stacks.AEKey;
 import appeng.api.stacks.AEKeyType;
 import appeng.api.storage.AEKeyFilter;
 import appeng.api.storage.MEStorage;
+import appeng.api.storage.cells.StorageCell;
 import com.mojang.logging.LogUtils;
 import dan200.computercraft.api.lua.IArguments;
 import dan200.computercraft.api.lua.LuaException;
@@ -516,6 +517,117 @@ public final class MeBridgeMethods implements GenericPeripheral {
     }
 
     /**
+     * getCellContents(drive, slot) -> the resources stored in one cell, as getItems entries. Read
+     * from the cell itself, so it also answers for a drive that is not powered.
+     */
+    @LuaFunction(mainThread = true)
+    public MethodResult getCellContents(IInWorldGridNodeHost host, IArguments args) throws LuaException {
+        Object driveId = args.get(0);
+        int slot = cellSlot(args, 1);
+        IGrid grid = infoGrid(host);
+        if (grid == null) return notConnected(null);
+        NetworkInfo.DriveLookup found = findDrive(grid, driveId, slot);
+        if (found.drive() == null) return MethodResult.of(null, found.status());
+        StorageCell cell = found.drive().getOriginalCellInventory(slot - 1);
+        if (cell == null) return MethodResult.of(null, "CELL_NOT_FOUND");
+        ICraftingService cs = grid.getCraftingService();
+        Map<AEKey, String> names = new HashMap<>();
+        List<Object> out = new ArrayList<>();
+        try {
+            for (var e : cell.getAvailableStacks()) {
+                if (e.getLongValue() > 0) out.add(stack(e.getKey(), e.getLongValue(), cs, names));
+            }
+        } catch (RuntimeException e) {
+            LOG.debug("Reading the contents of cell slot {} failed", slot, e);
+            return MethodResult.of(null, "ERROR: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
+        }
+        return MethodResult.of(out);
+    }
+
+    /**
+     * moveBetweenCells(filter, fromDrive, fromSlot, toDrive, toSlot) -> amount moved. Moves what
+     * matches the filter from one cell straight into another, inside the network. With no count in
+     * the filter it moves everything that matches and fits. Each resource is extracted from the
+     * source cell, inserted into the destination, and any shortfall goes back to the source (or,
+     * failing that, into the network) in a finally.
+     */
+    @LuaFunction(mainThread = true)
+    public MethodResult moveBetweenCells(IInWorldGridNodeHost host, IArguments args) throws LuaException {
+        Config.require(Config.ALLOW_CELL_MOVE, "Moving between cells");
+        Filter f = Filter.req(args, 0, Long.MAX_VALUE);
+        Object fromId = args.get(1);
+        int fromSlot = cellSlot(args, 2);
+        Object toId = args.get(3);
+        int toSlot = cellSlot(args, 4);
+        IGrid grid = grid(host);
+        if (grid == null) return notConnected(0);
+        NetworkInfo.DriveLookup from = findDrive(grid, fromId, fromSlot);
+        if (from.drive() == null) return MethodResult.of(0, from.status());
+        NetworkInfo.DriveLookup to = findDrive(grid, toId, toSlot);
+        if (to.drive() == null) return MethodResult.of(0, to.status());
+        if (from.drive() == to.drive() && fromSlot == toSlot) throw new LuaException("source and destination are the same cell");
+        if (!from.drive().isPowered() || !to.drive().isPowered()) return MethodResult.of(0, "DRIVE_UNPOWERED");
+        MEStorage src = from.drive().getCellInventory(fromSlot - 1);
+        MEStorage dst = to.drive().getCellInventory(toSlot - 1);
+        if (src == null || dst == null) return MethodResult.of(0, "CELL_NOT_FOUND");
+        MEStorage network = grid.getStorageService().getInventory();
+        IActionSource as = IActionSource.ofMachine(() -> node(host));
+
+        List<AEKey> keys = new ArrayList<>();
+        for (var e : src.getAvailableStacks()) {
+            if (e.getLongValue() > 0 && f.matches(e.getKey())) keys.add(e.getKey());
+        }
+        long remaining = f.count;
+        long moved = 0;
+        for (AEKey key : keys) {
+            if (remaining <= 0) break;
+            long avail = src.extract(key, remaining, Actionable.SIMULATE, as);
+            if (avail <= 0) continue;
+            long fits = dst.insert(key, avail, Actionable.SIMULATE, as);
+            if (fits <= 0) continue;
+            long taken = src.extract(key, fits, Actionable.MODULATE, as);
+            if (taken <= 0) continue;
+            long put = 0;
+            try {
+                put = dst.insert(key, taken, Actionable.MODULATE, as);
+            } finally {
+                long left = taken - put;
+                if (left > 0) handBack(key, left, src, network, as);
+            }
+            moved += put;
+            remaining -= put;
+        }
+        return MethodResult.of(moved);
+    }
+
+    /** Returns amount of key to the source cell, then to the network; logs whatever neither takes. */
+    private static void handBack(AEKey key, long amount, MEStorage src, MEStorage network, IActionSource as) {
+        long back = 0;
+        try {
+            back = src.insert(key, amount, Actionable.MODULATE, as);
+        } catch (RuntimeException e) {
+            LOG.warn("moveBetweenCells: returning {} x {} to the source cell failed", amount, key.getId(), e);
+        }
+        if (back < amount) {
+            try {
+                back += network.insert(key, amount - back, Actionable.MODULATE, as);
+            } catch (RuntimeException e) {
+                LOG.warn("moveBetweenCells: returning {} x {} to the network failed", amount - back, key.getId(), e);
+            }
+        }
+        if (back < amount) LOG.warn("moveBetweenCells: {} x {} could not be returned and was lost", amount - back, key.getId());
+    }
+
+    /** findDrive plus the slot range check shared by the cell methods (slot 0 means the whole drive). */
+    private static NetworkInfo.DriveLookup findDrive(IGrid grid, Object driveId, int slot) throws LuaException {
+        NetworkInfo.DriveLookup found = NetworkInfo.findDrive(grid, driveId);
+        if (found.drive() != null && slot > found.drive().getCellCount()) {
+            throw new LuaException("slot must be between 1 and " + found.drive().getCellCount() + " for this drive");
+        }
+        return found;
+    }
+
+    /**
      * importItemToDrive(filter, source, drive) -> amount moved. Like importItem, but everything goes
      * into the cells of one drive or ME chest instead of wherever the network's priorities send it.
      * drive is a position {x, y, z} as getDrives returns it, or the drive's custom name.
@@ -538,14 +650,14 @@ public final class MeBridgeMethods implements GenericPeripheral {
     @LuaFunction(mainThread = true)
     public MethodResult importItemToCell(IInWorldGridNodeHost host, IComputerAccess computer, IArguments args) throws LuaException {
         requireDirectImport();
-        return importDirect(host, computer, Filter.opt(args, 0, DEFAULT_ITEM_COUNT), args.getString(1), args.get(2), cellSlot(args),
+        return importDirect(host, computer, Filter.opt(args, 0, DEFAULT_ITEM_COUNT), args.getString(1), args.get(2), cellSlot(args, 3),
                 Capabilities.Item.BLOCK, r -> AEItemKey.of((ItemResource) r));
     }
 
     @LuaFunction(mainThread = true)
     public MethodResult importFluidToCell(IInWorldGridNodeHost host, IComputerAccess computer, IArguments args) throws LuaException {
         requireDirectImport();
-        return importDirect(host, computer, Filter.opt(args, 0, DEFAULT_FLUID_COUNT), args.getString(1), args.get(2), cellSlot(args),
+        return importDirect(host, computer, Filter.opt(args, 0, DEFAULT_FLUID_COUNT), args.getString(1), args.get(2), cellSlot(args, 3),
                 Capabilities.Fluid.BLOCK, r -> AEFluidKey.of((FluidResource) r));
     }
 
@@ -555,8 +667,8 @@ public final class MeBridgeMethods implements GenericPeripheral {
     }
 
     /** The 1-based slot argument of the ToCell methods; checked against the drive's slot count later. */
-    private static int cellSlot(IArguments args) throws LuaException {
-        int slot = args.getInt(3);
+    private static int cellSlot(IArguments args, int i) throws LuaException {
+        int slot = args.getInt(i);
         if (slot < 1) throw new LuaException("slot must be 1 or more");
         return slot;
     }
@@ -639,12 +751,9 @@ public final class MeBridgeMethods implements GenericPeripheral {
         if (grid == null) return notConnected(0);
         ResourceHandler<R> handler = resolve(host, computer, target, cap);
         if (handler == null) return MethodResult.of(0, "INVENTORY_NOT_FOUND");
-        NetworkInfo.DriveLookup found = NetworkInfo.findDrive(grid, driveId);
+        NetworkInfo.DriveLookup found = findDrive(grid, driveId, slot);
         if (found.drive() == null) return MethodResult.of(0, found.status());
         IChestOrDrive drive = found.drive();
-        if (slot > drive.getCellCount()) {
-            throw new LuaException("slot must be between 1 and " + drive.getCellCount() + " for this drive");
-        }
         if (!drive.isPowered()) return MethodResult.of(0, "DRIVE_UNPOWERED");
         MEStorage dest;
         if (slot > 0) {
