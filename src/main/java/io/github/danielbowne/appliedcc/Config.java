@@ -9,6 +9,7 @@ final class Config {
     static final ModConfigSpec.BooleanValue ENABLED;
     static final ModConfigSpec.BooleanValue ALLOW_EXPORT;
     static final ModConfigSpec.BooleanValue ALLOW_IMPORT;
+    static final ModConfigSpec.BooleanValue ALLOW_DIRECT_IMPORT;
     static final ModConfigSpec.BooleanValue ALLOW_CRAFTING;
     static final ModConfigSpec.BooleanValue ALLOW_CANCEL;
     static final ModConfigSpec.BooleanValue ALLOW_ON_CABLES;
@@ -25,6 +26,9 @@ final class Config {
                 .define("allowExport", true);
         ALLOW_IMPORT = b.comment("Allow importItem/importFluid (moving things into the ME network).")
                 .define("allowImport", true);
+        ALLOW_DIRECT_IMPORT = b.comment("Allow importItemToDrive/importFluidToDrive and importItemToCell/importFluidToCell",
+                        "(moving things into one chosen drive or cell, past the network's priorities). Needs allowImport too.")
+                .define("allowDirectImport", true);
         ALLOW_CRAFTING = b.comment("Allow craftItem/craftFluid.")
                 .define("allowCrafting", true);
         ALLOW_CANCEL = b.comment("Allow cancelCraftingTasks.")

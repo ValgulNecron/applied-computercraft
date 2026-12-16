@@ -1,6 +1,7 @@
 package io.github.danielbowne.appliedcc;
 
 import appeng.api.config.Actionable;
+import appeng.api.implementations.blockentities.IChestOrDrive;
 import appeng.api.networking.IGrid;
 import appeng.api.networking.IGridNode;
 import appeng.api.networking.IInWorldGridNodeHost;
@@ -29,6 +30,7 @@ import dan200.computercraft.api.peripheral.IPeripheral;
 import dan200.computercraft.api.peripheral.PeripheralType;
 import net.minecraft.core.Direction;
 import net.minecraft.core.registries.Registries;
+import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import net.minecraft.tags.TagKey;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -513,6 +515,52 @@ public final class MeBridgeMethods implements GenericPeripheral {
                 Capabilities.Fluid.BLOCK, r -> AEFluidKey.of((FluidResource) r));
     }
 
+    /**
+     * importItemToDrive(filter, source, drive) -> amount moved. Like importItem, but everything goes
+     * into the cells of one drive or ME chest instead of wherever the network's priorities send it.
+     * drive is a position {x, y, z} as getDrives returns it, or the drive's custom name.
+     */
+    @LuaFunction(mainThread = true)
+    public MethodResult importItemToDrive(IInWorldGridNodeHost host, IComputerAccess computer, IArguments args) throws LuaException {
+        requireDirectImport();
+        return importDirect(host, computer, Filter.opt(args, 0, DEFAULT_ITEM_COUNT), args.getString(1), args.get(2), 0,
+                Capabilities.Item.BLOCK, r -> AEItemKey.of((ItemResource) r));
+    }
+
+    @LuaFunction(mainThread = true)
+    public MethodResult importFluidToDrive(IInWorldGridNodeHost host, IComputerAccess computer, IArguments args) throws LuaException {
+        requireDirectImport();
+        return importDirect(host, computer, Filter.opt(args, 0, DEFAULT_FLUID_COUNT), args.getString(1), args.get(2), 0,
+                Capabilities.Fluid.BLOCK, r -> AEFluidKey.of((FluidResource) r));
+    }
+
+    /** importItemToCell(filter, source, drive, slot) -> amount moved, into the one cell in that slot (1-based, as getCells gives it). */
+    @LuaFunction(mainThread = true)
+    public MethodResult importItemToCell(IInWorldGridNodeHost host, IComputerAccess computer, IArguments args) throws LuaException {
+        requireDirectImport();
+        return importDirect(host, computer, Filter.opt(args, 0, DEFAULT_ITEM_COUNT), args.getString(1), args.get(2), cellSlot(args),
+                Capabilities.Item.BLOCK, r -> AEItemKey.of((ItemResource) r));
+    }
+
+    @LuaFunction(mainThread = true)
+    public MethodResult importFluidToCell(IInWorldGridNodeHost host, IComputerAccess computer, IArguments args) throws LuaException {
+        requireDirectImport();
+        return importDirect(host, computer, Filter.opt(args, 0, DEFAULT_FLUID_COUNT), args.getString(1), args.get(2), cellSlot(args),
+                Capabilities.Fluid.BLOCK, r -> AEFluidKey.of((FluidResource) r));
+    }
+
+    private static void requireDirectImport() throws LuaException {
+        Config.require(Config.ALLOW_IMPORT, "Importing");
+        Config.require(Config.ALLOW_DIRECT_IMPORT, "Importing into a chosen drive or cell");
+    }
+
+    /** The 1-based slot argument of the ToCell methods; checked against the drive's slot count later. */
+    private static int cellSlot(IArguments args) throws LuaException {
+        int slot = args.getInt(3);
+        if (slot < 1) throw new LuaException("slot must be 1 or more");
+        return slot;
+    }
+
     /*
      * Never call into ME storage while one of our NeoForge transactions is open: AE2's storage bus
      * opens its own root transaction and NeoForge forbids two roots on one thread. So each side is
@@ -573,9 +621,94 @@ public final class MeBridgeMethods implements GenericPeripheral {
         if (grid == null) return notConnected(0);
         ResourceHandler<R> handler = resolve(host, computer, target, cap);
         if (handler == null) return MethodResult.of(0, "INVENTORY_NOT_FOUND");
-        MEStorage storage = grid.getStorageService().getInventory();
         IActionSource src = IActionSource.ofMachine(() -> node(host));
+        return MethodResult.of(moveIn(handler, grid.getStorageService().getInventory(), src, f, toKey, "importItem"));
+    }
 
+    /**
+     * The ToDrive and ToCell imports: the same move as importInto, but into the cells of one drive
+     * (slot 0) or into the single cell in a 1-based slot. Goes through the drive's own cell handlers
+     * (IChestOrDrive.getCellInventory), which apply each cell's partition and keep the drive's state
+     * and the network's view of its contents up to date.
+     */
+    private <R extends Resource> MethodResult importDirect(IInWorldGridNodeHost host, IComputerAccess computer, Filter f,
+                                                           String target, Object driveId, int slot,
+                                                           BlockCapability<ResourceHandler<R>, Direction> cap,
+                                                           Function<R, AEKey> toKey) throws LuaException {
+        IGrid grid = grid(host);
+        if (grid == null) return notConnected(0);
+        ResourceHandler<R> handler = resolve(host, computer, target, cap);
+        if (handler == null) return MethodResult.of(0, "INVENTORY_NOT_FOUND");
+        NetworkInfo.DriveLookup found = NetworkInfo.findDrive(grid, driveId);
+        if (found.drive() == null) return MethodResult.of(0, found.status());
+        IChestOrDrive drive = found.drive();
+        if (slot > drive.getCellCount()) {
+            throw new LuaException("slot must be between 1 and " + drive.getCellCount() + " for this drive");
+        }
+        if (!drive.isPowered()) return MethodResult.of(0, "DRIVE_UNPOWERED");
+        MEStorage dest;
+        if (slot > 0) {
+            dest = drive.getCellInventory(slot - 1);
+            if (dest == null) return MethodResult.of(0, "CELL_NOT_FOUND");
+        } else {
+            dest = new DriveCells(drive);
+            if (!((DriveCells) dest).hasCells()) return MethodResult.of(0, "CELL_NOT_FOUND");
+        }
+        IActionSource src = IActionSource.ofMachine(() -> node(host));
+        return MethodResult.of(moveIn(handler, dest, src, f, toKey, slot > 0 ? "importToCell" : "importToDrive"));
+    }
+
+    /**
+     * All the cells of one drive as one insert-only storage. A resource goes first into the cells
+     * that already hold it, then into the others, each in slot order, which is how AE2 fills
+     * cells of equal priority. Extract is never used (moveIn hands shortfalls back to the source).
+     */
+    private static final class DriveCells implements MEStorage {
+        private final IChestOrDrive drive;
+
+        DriveCells(IChestOrDrive drive) {
+            this.drive = drive;
+        }
+
+        boolean hasCells() {
+            for (int i = 0; i < drive.getCellCount(); i++) {
+                if (drive.getCellInventory(i) != null) return true;
+            }
+            return false;
+        }
+
+        @Override
+        public long insert(AEKey what, long amount, Actionable mode, IActionSource source) {
+            int n = drive.getCellCount();
+            MEStorage[] cells = new MEStorage[n];
+            boolean[] holds = new boolean[n];
+            for (int i = 0; i < n; i++) {
+                cells[i] = drive.getCellInventory(i);
+                holds[i] = cells[i] != null && cells[i].extract(what, 1, Actionable.SIMULATE, source) > 0;
+            }
+            long done = 0;
+            for (int pass = 0; pass < 2; pass++) {
+                for (int i = 0; i < n && done < amount; i++) {
+                    if (cells[i] == null || holds[i] != (pass == 0)) continue;
+                    done += cells[i].insert(what, amount - done, mode, source);
+                }
+            }
+            return done;
+        }
+
+        @Override
+        public Component getDescription() {
+            return Component.literal("drive");
+        }
+    }
+
+    /**
+     * Moves what matches f out of handler into storage, slot by slot, and returns how much was
+     * stored. Each side moves in its own step (see above); whatever storage does not take goes back
+     * to the source.
+     */
+    private static <R extends Resource> long moveIn(ResourceHandler<R> handler, MEStorage storage, IActionSource src,
+                                                    Filter f, Function<R, AEKey> toKey, String what) {
         long remaining = f.count;
         long moved = 0;
         for (int slot = 0; slot < handler.size() && remaining > 0; slot++) {
@@ -607,16 +740,16 @@ public final class MeBridgeMethods implements GenericPeripheral {
                         if (back < left) back += handler.insert(res, (int) (left - back), tx);
                         tx.commit();
                     } catch (RuntimeException e) {
-                        LOG.warn("importItem: returning {} x {} to the source inventory failed", left, key.getId(), e);
+                        LOG.warn("{}: returning {} x {} to the source inventory failed", what, left, key.getId(), e);
                     }
-                    if (back < left) LOG.warn("importItem: {} x {} could not be returned to the source inventory and was lost", left - back, key.getId());
+                    if (back < left) LOG.warn("{}: {} x {} could not be returned to the source inventory and was lost", what, left - back, key.getId());
                 }
             }
             moved += stored;
             remaining -= stored;
             if (stored < extracted) break; // ME is full for this resource
         }
-        return MethodResult.of(moved);
+        return moved;
     }
 
     /**
