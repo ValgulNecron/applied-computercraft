@@ -30,7 +30,8 @@ final class Config {
         ALLOW_DIRECT_IMPORT = b.comment("Allow importItemToDrive/importFluidToDrive and importItemToCell/importFluidToCell",
                         "(moving things into one chosen drive or cell, past the network's priorities). Needs allowImport too.")
                 .define("allowDirectImport", true);
-        ALLOW_CELL_MOVE = b.comment("Allow moveBetweenCells (moving things from one cell straight into another, inside the network).")
+        ALLOW_CELL_MOVE = b.comment("Allow moveBetweenCells (moving things from one cell straight into another, inside the network).",
+                        "Separate from allowDirectImport: it also places things in a chosen cell, but only things already in the network.")
                 .define("allowCellMove", true);
         ALLOW_CRAFTING = b.comment("Allow craftItem/craftFluid.")
                 .define("allowCrafting", true);

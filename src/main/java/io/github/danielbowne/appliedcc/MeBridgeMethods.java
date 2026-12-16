@@ -573,29 +573,36 @@ public final class MeBridgeMethods implements GenericPeripheral {
         MEStorage network = grid.getStorageService().getInventory();
         IActionSource as = IActionSource.ofMachine(() -> node(host));
 
-        List<AEKey> keys = new ArrayList<>();
-        for (var e : src.getAvailableStacks()) {
-            if (e.getLongValue() > 0 && f.matches(e.getKey())) keys.add(e.getKey());
-        }
         long remaining = f.count;
         long moved = 0;
-        for (AEKey key : keys) {
-            if (remaining <= 0) break;
-            long avail = src.extract(key, remaining, Actionable.SIMULATE, as);
-            if (avail <= 0) continue;
-            long fits = dst.insert(key, avail, Actionable.SIMULATE, as);
-            if (fits <= 0) continue;
-            long taken = src.extract(key, fits, Actionable.MODULATE, as);
-            if (taken <= 0) continue;
-            long put = 0;
-            try {
-                put = dst.insert(key, taken, Actionable.MODULATE, as);
-            } finally {
-                long left = taken - put;
-                if (left > 0) handBack(key, left, src, network, as);
+        try {
+            List<AEKey> keys = new ArrayList<>();
+            for (var e : src.getAvailableStacks()) {
+                if (e.getLongValue() > 0 && f.matches(e.getKey())) keys.add(e.getKey());
             }
-            moved += put;
-            remaining -= put;
+            for (AEKey key : keys) {
+                if (remaining <= 0) break;
+                long avail = src.extract(key, remaining, Actionable.SIMULATE, as);
+                if (avail <= 0) continue;
+                long fits = dst.insert(key, avail, Actionable.SIMULATE, as);
+                if (fits <= 0) continue;
+                long taken = src.extract(key, fits, Actionable.MODULATE, as);
+                if (taken <= 0) continue;
+                long put = 0;
+                try {
+                    put = dst.insert(key, taken, Actionable.MODULATE, as);
+                } finally {
+                    long left = taken - put;
+                    if (left > 0) handBack(key, left, src, network, as);
+                }
+                moved += put;
+                remaining -= put;
+            }
+        } catch (RuntimeException e) {
+            // A broken (add-on) cell: anything mid-move was handed back by the finally above;
+            // report what did move, with a status, instead of a raw Java error.
+            LOG.warn("moveBetweenCells: a cell threw after {} moved", moved, e);
+            return MethodResult.of(moved, "ERROR: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
         }
         return MethodResult.of(moved);
     }

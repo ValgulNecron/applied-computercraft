@@ -10,8 +10,9 @@
 -- Defrag: every few minutes (or when you touch the bottom line of the monitor)
 -- it finds resources spread over several cells and gathers each into as few
 -- cells as possible. Every cell holding a type pays bytesPerType for it, so
--- this frees bytes and type slots. Needs mod version 0.6.0 or later and
--- exposeDrivePositions = true on the server.
+-- this frees bytes and type slots. Needs a mod version with getCellContents
+-- and moveBetweenCells, and these server settings (all on by default):
+-- allowNetworkInfo, allowCellMove and exposeDrivePositions.
 
 local CONFIG = {
   bridgeSide = "left",    -- where the AE2 block is; falls back to peripheral.find
