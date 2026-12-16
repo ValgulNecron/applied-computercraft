@@ -690,7 +690,16 @@ public final class MeBridgeMethods implements GenericPeripheral {
             for (int pass = 0; pass < 2; pass++) {
                 for (int i = 0; i < n && done < amount; i++) {
                     if (cells[i] == null || holds[i] != (pass == 0)) continue;
-                    done += cells[i].insert(what, amount - done, mode, source);
+                    try {
+                        done += cells[i].insert(what, amount - done, mode, source);
+                    } catch (RuntimeException e) {
+                        // The cells before this one may already hold part of the amount, so a throw
+                        // must not escape: moveIn would then hand the whole amount back to the
+                        // source and duplicate what those cells took. Stop and report what was stored.
+                        LOG.warn("importToDrive: cell in slot {} threw while taking {} x {}; stopping with {} stored",
+                                i + 1, amount - done, what.getId(), done, e);
+                        return done;
+                    }
                 }
             }
             return done;

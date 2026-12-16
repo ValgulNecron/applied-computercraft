@@ -199,7 +199,7 @@ final class NetworkInfo {
      * The drive or ME chest on the grid that id names: a {x, y, z} table (a position as getDrives
      * returns it) or a string, the custom name the drive was given in an anvil or name press. A
      * position is refused while exposeDrivePositions is off, so it cannot be used to probe where
-     * the storage is. A name that more than one drive carries is DRIVE_NOT_UNIQUE.
+     * the storage is. A name or position that more than one drive matches is DRIVE_NOT_UNIQUE.
      */
     static DriveLookup findDrive(IGrid grid, Object id) throws LuaException {
         if (id instanceof String name) {
@@ -218,13 +218,16 @@ final class NetworkInfo {
                 throw new LuaException("drive positions are hidden on this server (exposeDrivePositions = false); name the drive and pass its name");
             }
             int x = coord(t, "x"), y = coord(t, "y"), z = coord(t, "z");
+            // A grid can span dimensions (quantum bridge), so two drives can share coordinates.
+            IChestOrDrive found = null;
             for (IChestOrDrive d : drives(grid)) {
                 if (d instanceof BlockEntity be && be.getBlockPos().getX() == x
                         && be.getBlockPos().getY() == y && be.getBlockPos().getZ() == z) {
-                    return new DriveLookup(d, null);
+                    if (found != null) return new DriveLookup(null, "DRIVE_NOT_UNIQUE");
+                    found = d;
                 }
             }
-            return new DriveLookup(null, "DRIVE_NOT_FOUND");
+            return found == null ? new DriveLookup(null, "DRIVE_NOT_FOUND") : new DriveLookup(found, null);
         }
         throw new LuaException("drive must be a position {x=, y=, z=} or the drive's custom name");
     }
