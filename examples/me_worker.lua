@@ -32,7 +32,7 @@ local CONFIG = {
   defragEvery = 300,      -- seconds between automatic defrag runs
   maxMovesPerRun = 64,    -- moves per defrag run, so a run never takes long
 
-  offload = true,         -- move items from the cells into drawers that hold them
+  offload = false,        -- move items from the cells into drawers that hold them (set true once the relays run)
   offloadEvery = 300,     -- seconds between automatic offload runs
   offloadTarget = "front", -- see the top of the file; "top" and "bottom" mean up and down from the AE block, so use another side
   relayTimeout = 3,       -- seconds to wait for relay answers
