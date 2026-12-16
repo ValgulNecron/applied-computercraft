@@ -1,0 +1,371 @@
+-- ME worker for the storage dashboard (Applied ComputerCraft).
+--
+-- Runs on the computer that touches a block of the network holding the
+-- drives (the me_bridge). It reads the drives and cells, sends the numbers to
+-- examples/me_dashboard.lua over an ender modem, and runs the two jobs:
+--
+-- Defrag: finds resources spread over several cells and gathers each into as
+-- few cells as possible (every cell holding a type pays bytesPerType for it).
+--
+-- Offload: moves items out of the cells into drawers that already hold them,
+-- never more than fits. Each drawer controller needs a computer next to it
+-- running examples/drawer_relay.lua with an ender modem. The items are
+-- exported into offloadTarget: an inventory next to THIS computer (a side
+-- name such as "front" or "back") or on its wired modem network, which leads
+-- to the drawers, normally an ME Interface of the network the drawers are on.
+-- That interface must not touch any block of the drives' network (adjacent
+-- AE2 blocks join their networks). On the drawers' network, give the storage
+-- buses on the drawer controllers the highest priority.
+--
+-- Needs a mod version with getCellContents and moveBetweenCells, and these
+-- server settings (all on by default): allowNetworkInfo, allowCellMove,
+-- allowExport and exposeDrivePositions.
+
+local CONFIG = {
+  bridgeSide = "left",    -- the AE2 block of the drives' network; falls back to peripheral.find
+  modemSide = "right",    -- ender modem; falls back to any wireless modem
+  protocol = "appliedcc_dash",          -- worker <-> dashboard
+  relayProtocol = "appliedcc_drawers",  -- worker <-> drawer relays
+  refresh = 5,            -- seconds between stats updates
+
+  defrag = true,          -- automatic defrag on or off
+  defragEvery = 300,      -- seconds between automatic defrag runs
+  maxMovesPerRun = 64,    -- moves per defrag run, so a run never takes long
+
+  offload = true,         -- move items from the cells into drawers that hold them
+  offloadEvery = 300,     -- seconds between automatic offload runs
+  offloadTarget = "front", -- see the top of the file; "top" and "bottom" mean up and down from the AE block, so use another side
+  relayTimeout = 3,       -- seconds to wait for relay answers
+  maxExportsPerRun = 64,  -- exportItem calls per offload run
+}
+
+local me
+if CONFIG.bridgeSide and peripheral.isPresent(CONFIG.bridgeSide) and peripheral.hasType(CONFIG.bridgeSide, "me_bridge") then
+  me = peripheral.wrap(CONFIG.bridgeSide)
+else
+  me = peripheral.find("me_bridge")
+end
+if not me then error("No me_bridge found. Put an AE2 block of the drives' network next to the computer.", 0) end
+
+local modemSide = CONFIG.modemSide
+if not (modemSide and peripheral.hasType(modemSide, "modem")) then
+  local m = peripheral.find("modem", function(_, m) return m.isWireless() end)
+  modemSide = m and peripheral.getName(m)
+end
+if not modemSide then error("No ender or wireless modem on this computer.", 0) end
+rednet.open(modemSide)
+
+local function now() return os.epoch("utc") / 1000 end
+
+-- ---------------------------------------------------------------- formatting
+
+local function fmt(n)
+  n = n or 0
+  if n >= 1e12 then return ("%.1fT"):format(n / 1e12) end
+  if n >= 1e9 then return ("%.1fG"):format(n / 1e9) end
+  if n >= 1e6 then return ("%.1fM"):format(n / 1e6) end
+  if n >= 1e4 then return ("%.1fk"):format(n / 1e3) end
+  return tostring(math.floor(n))
+end
+
+local function frac(used, total)
+  if not total or total <= 0 then return 0 end
+  return math.max(0, math.min(1, used / total))
+end
+
+local function fillColor(f)
+  if f < 0.6 then return colors.green end
+  if f < 0.85 then return colors.orange end
+  return colors.red
+end
+
+local GROUP_COLOR = { item = colors.lightBlue, fluid = colors.cyan }
+
+local function groupLabel(cell)
+  if cell.type == "item" then return "Items" end
+  if cell.type == "fluid" then return "Fluids" end
+  local id = cell.keyType or "?"
+  local short = id:match(":(.+)$") or id
+  return short:sub(1, 1):upper() .. short:sub(2)
+end
+
+local function hex(c) return colors.toBlit(c) end
+
+-- ---------------------------------------------------------------- data
+
+local function scan()
+  local ok, drives, err = pcall(me.getDrives)
+  if not ok then return nil, tostring(drives) end
+  if not drives then return nil, err or "NOT_CONNECTED" end
+  local groups, order = {}, {}
+  local total, used = 0, 0
+  for _, d in ipairs(drives) do
+    for _, c in ipairs(d.cells) do
+      if d.powered and c.keyType and c.totalBytes then
+        local g = groups[c.keyType]
+        if not g then
+          g = { label = groupLabel(c), color = GROUP_COLOR[c.type] or colors.purple, type = c.type,
+                bytes = 0, used = 0, types = 0, usedTypes = 0, cells = 0 }
+          groups[c.keyType] = g
+          order[#order + 1] = c.keyType
+        end
+        g.bytes = g.bytes + c.totalBytes
+        g.used = g.used + (c.usedBytes or 0)
+        g.types = g.types + (c.totalTypes or 0)
+        g.usedTypes = g.usedTypes + (c.usedTypes or 0)
+        g.cells = g.cells + 1
+        total = total + c.totalBytes
+        used = used + (c.usedBytes or 0)
+      end
+    end
+  end
+  local rank = { item = 1, fluid = 2 }
+  table.sort(order, function(a, b)
+    local ra, rb = rank[groups[a].type] or 3, rank[groups[b].type] or 3
+    if ra ~= rb then return ra < rb end
+    return a < b
+  end)
+  local list = {}
+  for _, k in ipairs(order) do list[#list + 1] = groups[k] end
+  return { drives = drives, groups = list, total = total, used = used }
+end
+
+-- ---------------------------------------------------------------- defrag
+
+local defragStatus = { text = "idle", last = nil }
+
+-- Gathers each resource that sits in several cells into as few cells as
+-- possible: the cell holding the most of it takes from the one holding the
+-- least, until that one is empty or the target is full, and so on.
+local function defrag(onProgress)
+  local ok, drives = pcall(me.getDrives)
+  if not ok or not drives then return nil, "network not readable" end
+
+  local spread = {} -- "keyType|name" -> { name, keyType, cells = { "x,y,z#slot" -> entry } }
+  for _, d in ipairs(drives) do
+    if d.powered then
+      if not d.position then return nil, "drive positions hidden (exposeDrivePositions)" end
+      for _, c in ipairs(d.cells) do
+        if c.keyType and (c.usedTypes or 0) > 0 then
+          local okc, contents = pcall(me.getCellContents, d.position, c.slot)
+          if okc and contents then
+            for _, s in ipairs(contents) do
+              local k = s.keyType .. "|" .. s.name
+              local r = spread[k]
+              if not r then r = { name = s.name, keyType = s.keyType, cells = {} }; spread[k] = r end
+              local id = ("%d,%d,%d#%d"):format(d.position.x, d.position.y, d.position.z, c.slot)
+              local e = r.cells[id]
+              if not e then e = { pos = d.position, slot = c.slot, amount = 0 }; r.cells[id] = e end
+              e.amount = e.amount + s.count
+            end
+          end
+        end
+      end
+    end
+  end
+
+  local work = {}
+  for _, r in pairs(spread) do
+    local list = {}
+    for _, e in pairs(r.cells) do list[#list + 1] = e end
+    if #list > 1 then
+      table.sort(list, function(a, b) return a.amount > b.amount end)
+      work[#work + 1] = { name = r.name, keyType = r.keyType, list = list }
+    end
+  end
+  if #work == 0 then return { spread = 0, merged = 0, moves = 0, moved = 0 } end
+
+  local moves, moved, merged = 0, 0, 0
+  for _, w in ipairs(work) do
+    local list = w.list
+    local i, j = 1, #list
+    while i < j and moves < CONFIG.maxMovesPerRun do
+      local src, dst = list[j], list[i]
+      local okm, n = pcall(me.moveBetweenCells,
+        { name = w.name, keyType = w.keyType, count = src.amount },
+        src.pos, src.slot, dst.pos, dst.slot)
+      moves = moves + 1
+      n = (okm and n) or 0
+      moved = moved + n
+      src.amount = src.amount - n
+      if src.amount <= 0 then
+        j = j - 1
+        merged = merged + 1
+      else
+        i = i + 1 -- target full (or the move failed): try the next target
+      end
+      if onProgress and moves % 8 == 0 then onProgress(moves) end
+    end
+    if moves >= CONFIG.maxMovesPerRun then break end
+  end
+  return { spread = #work, merged = merged, moves = moves, moved = moved }
+end
+
+-- ---------------------------------------------------------------- offload
+
+local offloadStatus = { text = "idle", last = nil }
+-- Asks every relay what its drawers hold. Returns item name -> free space
+-- (limit - count, summed over all relays), and how many relays answered.
+-- Note: rednet.receive drops other events while it waits.
+local function drawerSpace()
+  rednet.broadcast({ type = "list" }, CONFIG.relayProtocol)
+  local free, answered, seen = {}, 0, {}
+  local deadline = os.clock() + CONFIG.relayTimeout
+  while true do
+    local left = deadline - os.clock()
+    if left <= 0 then break end
+    local id, msg = rednet.receive(CONFIG.relayProtocol, left)
+    if not id then break end
+    if not seen[id] and type(msg) == "table" and msg.type == "list" and type(msg.items) == "table" then
+      seen[id] = true
+      answered = answered + 1
+      for name, e in pairs(msg.items) do
+        if type(name) == "string" and type(e) == "table" and type(e.count) == "number" and type(e.limit) == "number" then
+          free[name] = (free[name] or 0) + math.max(0, e.limit - e.count)
+        end
+      end
+    end
+  end
+  return free, answered
+end
+
+-- What the cells hold, per item name, leaving out items with components
+-- (enchantments, damage...): exportItem matches by name only, so it could
+-- pick a different variant than the drawer holds.
+local function cellItems()
+  local ok, drives = pcall(me.getDrives)
+  if not ok or not drives then return nil, "network not readable" end
+  local amounts = {}
+  for _, d in ipairs(drives) do
+    if d.powered and d.position then
+      for _, c in ipairs(d.cells) do
+        if c.type == "item" and (c.usedTypes or 0) > 0 then
+          local okc, contents = pcall(me.getCellContents, d.position, c.slot)
+          if okc and contents then
+            for _, s in ipairs(contents) do
+              if not s.hasComponents then amounts[s.name] = (amounts[s.name] or 0) + s.count end
+            end
+          end
+        end
+      end
+    elseif d.powered then
+      return nil, "drive positions hidden (exposeDrivePositions)"
+    end
+  end
+  return amounts
+end
+
+local function offload()
+  local free, answered = drawerSpace()
+  if answered == 0 then return nil, "no relay answered" end
+  local amounts, err = cellItems()
+  if not amounts then return nil, err end
+  local calls, moved, kinds = 0, 0, 0
+  for name, have in pairs(amounts) do
+    local want = math.min(have, free[name] or 0)
+    local movedThis = 0
+    while want > 0 and calls < CONFIG.maxExportsPerRun do
+      local ok, n, status = pcall(me.exportItem, { name = name, count = want }, CONFIG.offloadTarget)
+      calls = calls + 1
+      if not ok then return nil, tostring(n) end
+      if status == "INVENTORY_NOT_FOUND" then return nil, "offloadTarget not found" end
+      if not n or n <= 0 then break end
+      want = want - n
+      movedThis = movedThis + n
+    end
+    if movedThis > 0 then
+      kinds = kinds + 1
+      moved = moved + movedThis
+    end
+    if calls >= CONFIG.maxExportsPerRun then break end
+  end
+  return { relays = answered, kinds = kinds, moved = moved }
+end
+
+-- ---------------------------------------------------------------- main loop
+
+local nextDefrag = now() + 10
+local nextOffload = now() + 20
+local data, dataErr
+
+-- What the dashboard needs, without the cell contents.
+local function stats()
+  local msg = { type = "stats", time = os.epoch("utc"), err = dataErr }
+  if data then
+    msg.groups = data.groups
+    msg.total, msg.used = data.total, data.used
+    msg.drives = {}
+    for _, d in ipairs(data.drives) do
+      local cells = {}
+      for _, c in ipairs(d.cells) do
+        cells[#cells + 1] = { slot = c.slot, totalBytes = c.totalBytes, usedBytes = c.usedBytes, state = c.state }
+      end
+      msg.drives[#msg.drives + 1] = { name = d.name, powered = d.powered, cellCount = d.cellCount, cells = cells }
+    end
+  end
+  local t = now()
+  msg.defrag = { on = CONFIG.defrag, running = defragStatus.text == "running", inSec = math.max(0, math.floor(nextDefrag - t)), last = defragStatus.last }
+  msg.offload = { on = CONFIG.offload, running = offloadStatus.text == "running", inSec = math.max(0, math.floor(nextOffload - t)), last = offloadStatus.last }
+  return msg
+end
+
+local function send()
+  rednet.broadcast(stats(), CONFIG.protocol)
+  term.clear()
+  term.setCursorPos(1, 1)
+  print("ME worker, sending to the dashboard")
+  print(data and (fmt(data.used) .. " / " .. fmt(data.total) .. " bytes used") or ("Cannot read the network: " .. tostring(dataErr)))
+  print("Defrag:  " .. (defragStatus.last or "not run yet"))
+  print("Offload: " .. (offloadStatus.last or "not run yet"))
+end
+
+local function runDefrag()
+  defragStatus.text = "running"
+  send()
+  local result, err = defrag()
+  if result then
+    defragStatus.last = result.spread == 0 and "clean" or ("%d merged"):format(result.spread)
+  else
+    defragStatus.last = tostring(err)
+  end
+  defragStatus.text = "idle"
+  nextDefrag = now() + CONFIG.defragEvery
+end
+
+local function runOffload()
+  offloadStatus.text = "running"
+  send()
+  local result, err = offload()
+  if result then
+    offloadStatus.last = result.moved > 0 and (fmt(result.moved) .. " sent") or "nothing to send"
+  else
+    offloadStatus.last = tostring(err)
+  end
+  offloadStatus.text = "idle"
+  nextOffload = now() + CONFIG.offloadEvery
+end
+
+local timer = os.startTimer(0)
+while true do
+  local ev, a, b, c = os.pullEvent()
+  if ev == "timer" and a == timer then
+    data, dataErr = scan()
+    if CONFIG.defrag and data and now() >= nextDefrag then
+      runDefrag()
+      data, dataErr = scan()
+    end
+    if CONFIG.offload and data and now() >= nextOffload then
+      runOffload()
+      data, dataErr = scan()
+    end
+    send()
+    timer = os.startTimer(CONFIG.refresh)
+  elseif ev == "rednet_message" and c == CONFIG.protocol and type(b) == "table" and b.type == "cmd" then
+    if b.cmd == "defrag" then runDefrag() elseif b.cmd == "offload" then runOffload() end
+    data, dataErr = scan()
+    send()
+    -- the run may have swallowed the pending timer (peripheral calls and
+    -- rednet.receive drop other events while they wait), so start a new one
+    timer = os.startTimer(CONFIG.refresh)
+  end
+end

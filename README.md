@@ -207,26 +207,17 @@ Used bytes are worked out as AE2 does for basic cells: `usedTypes * bytesPerType
   print(me.importItemToDrive({}, "up", {x = 10, y = 64, z = -3}))
   ```
 
-## Example: storage dashboard and defrag
+## Example: storage dashboard, defrag and drawer offload
 
-[`examples/me_dashboard.lua`](examples/me_dashboard.lua) puts the network's storage on an advanced monitor: for items, fluids and any add-on storage type, bytes used out of total and types used out of total, a map of every drive with each cell coloured by how full it is, and a graph of usage over time. A 3 wide by 2 tall monitor (57 x 24 characters at text scale 0.5) fits all of it; a bigger one shows more drives and a longer graph.
+Three CC programs in [`examples/`](examples/) that work together over ender modems (rednet), so the screen, the drives and the drawers can be far apart or in other dimensions:
 
-It also defrags: every 5 minutes, or when you touch the bottom line of the monitor, it looks for resources stored in more than one cell and gathers each into as few cells as possible with `moveBetweenCells`. Every cell that holds a type pays that cell's bytes-per-type for it, so this frees bytes and type slots. A run makes at most 64 moves.
+- [`me_worker.lua`](examples/me_worker.lua), on a computer next to a block of the network that holds the drives (the `me_bridge`), with an ender modem. It reads the drives and cells, sends the numbers to the dashboard every 5 seconds, and runs two jobs:
+  - **Defrag**, every 5 minutes: finds resources stored in more than one cell and gathers each into as few cells as possible with `moveBetweenCells`. Every cell that holds a type pays that cell's bytes-per-type for it, so this frees bytes and type slots. At most 64 moves a run.
+  - **Offload**, every 5 minutes: moves items out of the cells into drawers that already hold them, never more than fits. It asks the drawer relays what they hold and how much fits, then exports with `exportItem` into `offloadTarget`: an inventory next to the worker computer (a side such as `"front"` or `"back"`) or on its wired modem network, normally an ME Interface of the network the drawers are on. `"top"` and `"bottom"` do not work there, because export targets read them as directions from the AE2 block. That interface must not touch any block of the drives' network (adjacent AE2 blocks join their networks). On the drawers' network, give the storage buses on the drawer controllers the highest priority, so AE2 puts the items into the drawers. Items with components (enchanted, damaged, named) stay in the cells, because `exportItem` matches by name. Keep the drives' network from seeing the drawers' network (no storage bus onto it), or `exportItem` may take the items from there and just move them in a circle.
+- [`me_dashboard.lua`](examples/me_dashboard.lua), on a computer with an advanced monitor and an ender modem. For items, fluids and any add-on storage type it shows bytes used out of total and types used out of total, a map of every drive with each cell coloured by how full it is, a graph of usage over time, and the status of both jobs. Touch `[defrag]` or `[offload]` on the bottom line to run one now. A 3 wide by 2 tall monitor (57 x 24 characters at text scale 0.5) fits all of it; a bigger one shows more drives and a longer graph.
+- [`drawer_relay.lua`](examples/drawer_relay.lua), on a computer next to each drawer controller (Functional Storage, or any block with an inventory), with an ender modem. It scans the drawers every 30 seconds and answers the worker. A modem placed on the controller itself does nothing: CC only reaches blocks next to a computer or on a wired modem network.
 
-Settings (sides, refresh, defrag interval, defrag on or off) are at the top of the file. It needs a mod version with `getCellContents` and `moveBetweenCells`, and these server settings, all on by default: `allowNetworkInfo`, `allowCellMove` for the defrag, and `exposeDrivePositions`, because it names cells by their drive's position.
-
-It can also offload into drawers (Functional Storage or any other block with an inventory): every 5 minutes, or when you touch `[offload]`, it moves items out of the cells into drawers that already hold them, never more than fits. Setup:
-
-- At each drawer controller, a computer next to the controller with an ender modem, running [`examples/drawer_relay.lua`](examples/drawer_relay.lua) as `startup.lua`. It scans the drawers every 30 seconds and tells the dashboard, for each item, how many are stored and how many fit. A modem placed on the controller itself does nothing: CC only reaches blocks next to a computer or on a wired modem network.
-- An ender modem on the dashboard computer (`modemSide`, `right` by default).
-- `offloadTarget`: the peripheral name of an inventory that leads to the drawers, normally an ME Interface of the network the drawers are on, attached to the dashboard computer with a wired modem and cable (its name looks like `ae2:interface_0`). Do not put that interface next to a block of the bridge's own network: adjacent AE2 blocks join their networks. On the drawers' network, give the storage buses on the drawer controllers the highest priority, so AE2 puts the items into the drawers and not somewhere else.
-- It needs `allowExport`. Items with components (enchanted, damaged, named) are left in the cells, because `exportItem` matches by name and could pick a different variant than the drawer holds. If the bridge's network can itself see the drawers' network (a storage bus onto it), `exportItem` may take the items from there instead of from the cells, so the offload would just move things in a circle: keep the drives' network separate.
-
-On the computer:
-
-```
-wget https://raw.githubusercontent.com/ValgulNecron/applied-computercraft/main/examples/me_dashboard.lua startup.lua
-```
+Save each as `startup.lua` on its computer. Sides and timings are at the top of each file. The worker needs a mod version with `getCellContents` and `moveBetweenCells`, and these server settings, all on by default: `allowNetworkInfo`, `allowCellMove`, `allowExport` and `exposeDrivePositions` (cells are named by their drive's position).
 
 ## Coming from Advanced Peripherals
 
