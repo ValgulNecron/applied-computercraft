@@ -1,11 +1,11 @@
--- Drawer relay for examples/me_dashboard.lua (Applied ComputerCraft).
+-- Drawer relay for examples/me_worker.lua (Applied ComputerCraft).
 --
 -- Runs on a computer placed next to a Functional Storage controller (or any
 -- other block that exposes an inventory), with an ender (or wireless) modem
 -- on the computer. It keeps a snapshot of what the drawers hold and answers
--- the dashboard's requests over rednet: for each item, how many are stored
--- and how many fit in total (the drawer limits), so the dashboard only sends
--- items that already have a drawer and only as many as fit.
+-- the worker's requests over rednet: for each item, how many are stored and
+-- how many fit in total (the drawer limits), so the worker only exports items
+-- that already have a drawer and only as many as fit.
 --
 -- A modem placed on the controller itself does nothing: CC only talks to
 -- blocks next to a computer or on a wired modem network.
@@ -38,6 +38,7 @@ rednet.open(peripheral.getName(modem))
 
 local label = os.getComputerLabel() or ("relay " .. os.getComputerID())
 local snapshot = { items = {}, time = 0, slots = 0 }
+local answered, lastAsker = 0, nil
 
 -- item name -> { count, limit } summed over every drawer slot holding it.
 -- Slot limits are read once and kept, since a drawer's limit only changes
@@ -73,6 +74,8 @@ local function scanner()
     print(("Inventory: %s"):format(invName))
     print(("Slots with items: %d"):format(snapshot.slots))
     print(("Last scan: %s"):format(textutils.formatTime(os.time(), true)))
+    print(("Protocol: %s on %s"):format(CONFIG.protocol, peripheral.getName(modem)))
+    print(("Requests answered: %d%s"):format(answered, lastAsker and (" (last from #" .. lastAsker .. ")") or ""))
     sleep(CONFIG.refresh)
   end
 end
@@ -82,6 +85,7 @@ local function responder()
     local id, msg = rednet.receive(CONFIG.protocol)
     if type(msg) == "table" and msg.type == "list" then
       rednet.send(id, { type = "list", label = label, items = snapshot.items, time = snapshot.time }, CONFIG.protocol)
+      answered, lastAsker = answered + 1, id
     end
   end
 end

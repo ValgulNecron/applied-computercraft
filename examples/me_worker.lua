@@ -37,7 +37,20 @@ local CONFIG = {
   offloadTarget = "front", -- see the top of the file; "top" and "bottom" mean up and down from the AE block, so use another side
   relayTimeout = 3,       -- seconds to wait for relay answers
   maxExportsPerRun = 64,  -- exportItem calls per offload run
+
+  -- Who to trust, by computer id (shown by the "id" command on each computer).
+  -- Empty means anyone: on a multiplayer server, fill these in, or any player
+  -- with an ender modem can start the jobs, read the stats or fake drawer space.
+  dashboardIds = {},      -- dashboards that get the stats and may send commands
+  relayIds = {},          -- drawer relays whose answers count
+  minCommandGap = 30,     -- seconds between runs started by a command
 }
+
+local function allowed(list, id)
+  if #list == 0 then return true end
+  for _, v in ipairs(list) do if v == id then return true end end
+  return false
+end
 
 local me
 if CONFIG.bridgeSide and peripheral.isPresent(CONFIG.bridgeSide) and peripheral.hasType(CONFIG.bridgeSide, "me_bridge") then
@@ -216,7 +229,7 @@ local function drawerSpace()
     if left <= 0 then break end
     local id, msg = rednet.receive(CONFIG.relayProtocol, left)
     if not id then break end
-    if not seen[id] and type(msg) == "table" and msg.type == "list" and type(msg.items) == "table" then
+    if not seen[id] and allowed(CONFIG.relayIds, id) and type(msg) == "table" and msg.type == "list" and type(msg.items) == "table" then
       seen[id] = true
       answered = answered + 1
       for name, e in pairs(msg.items) do
@@ -229,13 +242,13 @@ local function drawerSpace()
   return free, answered
 end
 
--- What the cells hold, per item name, leaving out items with components
--- (enchantments, damage...): exportItem matches by name only, so it could
--- pick a different variant than the drawer holds.
+-- What the cells hold, per item name. A name that has any variant with
+-- components (enchantments, damage, a custom name...) in any cell is left out
+-- altogether: exportItem matches by name only, so it could pick that variant.
 local function cellItems()
   local ok, drives = pcall(me.getDrives)
   if not ok or not drives then return nil, "network not readable" end
-  local amounts = {}
+  local amounts, variants = {}, {}
   for _, d in ipairs(drives) do
     if d.powered and d.position then
       for _, c in ipairs(d.cells) do
@@ -243,7 +256,8 @@ local function cellItems()
           local okc, contents = pcall(me.getCellContents, d.position, c.slot)
           if okc and contents then
             for _, s in ipairs(contents) do
-              if not s.hasComponents then amounts[s.name] = (amounts[s.name] or 0) + s.count end
+              if s.hasComponents then variants[s.name] = true
+              else amounts[s.name] = (amounts[s.name] or 0) + s.count end
             end
           end
         end
@@ -252,12 +266,13 @@ local function cellItems()
       return nil, "drive positions hidden (exposeDrivePositions)"
     end
   end
+  for name in pairs(variants) do amounts[name] = nil end
   return amounts
 end
 
 local function offload()
   local free, answered = drawerSpace()
-  if answered == 0 then return nil, "no relay answered" end
+  if answered == 0 then return nil, "no relay answered" .. (#CONFIG.relayIds > 0 and " (check relayIds)" or "") end
   local amounts, err = cellItems()
   if not amounts then return nil, err end
   local calls, moved, kinds = 0, 0, 0
@@ -310,7 +325,12 @@ local function stats()
 end
 
 local function send()
-  rednet.broadcast(stats(), CONFIG.protocol)
+  local msg = stats()
+  if #CONFIG.dashboardIds == 0 then
+    rednet.broadcast(msg, CONFIG.protocol)
+  else
+    for _, id in ipairs(CONFIG.dashboardIds) do rednet.send(id, msg, CONFIG.protocol) end
+  end
   term.clear()
   term.setCursorPos(1, 1)
   print("ME worker, sending to the dashboard")
@@ -324,7 +344,8 @@ local function runDefrag()
   send()
   local result, err = defrag()
   if result then
-    defragStatus.last = result.spread == 0 and "clean" or ("%d merged"):format(result.spread)
+    -- spread = resources found in more than one cell; one run makes at most maxMovesPerRun moves
+    defragStatus.last = result.spread == 0 and "clean" or ("%d moves, %d spread"):format(result.moves, result.spread)
   else
     defragStatus.last = tostring(err)
   end
@@ -345,6 +366,7 @@ local function runOffload()
   nextOffload = now() + CONFIG.offloadEvery
 end
 
+local lastCommand = 0
 local timer = os.startTimer(0)
 while true do
   local ev, a, b, c = os.pullEvent()
@@ -360,7 +382,9 @@ while true do
     end
     send()
     timer = os.startTimer(CONFIG.refresh)
-  elseif ev == "rednet_message" and c == CONFIG.protocol and type(b) == "table" and b.type == "cmd" then
+  elseif ev == "rednet_message" and c == CONFIG.protocol and type(b) == "table" and b.type == "cmd"
+      and allowed(CONFIG.dashboardIds, a) and now() - lastCommand >= CONFIG.minCommandGap then
+    lastCommand = now()
     if b.cmd == "defrag" then runDefrag() elseif b.cmd == "offload" then runOffload() end
     data, dataErr = scan()
     send()

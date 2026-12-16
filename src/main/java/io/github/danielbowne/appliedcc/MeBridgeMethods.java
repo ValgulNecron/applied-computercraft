@@ -588,15 +588,23 @@ public final class MeBridgeMethods implements GenericPeripheral {
                 if (fits <= 0) continue;
                 long taken = src.extract(key, fits, Actionable.MODULATE, as);
                 if (taken <= 0) continue;
+                // If the insert throws, the destination may already have kept part of it:
+                // measure what it really took, so only the rest goes back to the source.
+                long before = amountIn(dst, key);
                 long put = 0;
+                RuntimeException failure = null;
                 try {
                     put = dst.insert(key, taken, Actionable.MODULATE, as);
-                } finally {
-                    long left = taken - put;
-                    if (left > 0) handBack(key, left, src, network, as);
+                } catch (RuntimeException e) {
+                    failure = e;
+                    long after = amountIn(dst, key);
+                    put = before < 0 || after < 0 ? 0 : Math.max(0, Math.min(taken, after - before));
                 }
+                long left = taken - put;
+                if (left > 0) handBack(key, left, src, network, as);
                 moved += put;
                 remaining -= put;
+                if (failure != null) throw failure;
             }
         } catch (RuntimeException e) {
             // A broken (add-on) cell: anything mid-move was handed back by the finally above;
@@ -605,6 +613,15 @@ public final class MeBridgeMethods implements GenericPeripheral {
             return MethodResult.of(moved, "ERROR: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
         }
         return MethodResult.of(moved);
+    }
+
+    /** How much of key the storage holds, or -1 if it cannot be read. */
+    private static long amountIn(MEStorage storage, AEKey key) {
+        try {
+            return storage.getAvailableStacks().get(key);
+        } catch (RuntimeException e) {
+            return -1;
+        }
     }
 
     /** Returns amount of key to the source cell, then to the network; logs whatever neither takes. */
