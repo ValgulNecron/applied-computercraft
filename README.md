@@ -188,13 +188,29 @@ Used bytes are worked out as AE2 does for basic cells: `usedTypes * bytesPerType
   - the name of a peripheral the computer can see, such as `"left"` or `"minecraft:chest_0"`
 - For import, `{}` means anything.
 - If a storage bus on the same network watches the target inventory, the items just go around in a loop. The amount returned counts them anyway, even though nothing really moved.
+- `importItemToDrive(filter, source, drive)`, `importFluidToDrive(filter, source, drive)`: like `importItem` and `importFluid`, but everything goes into the cells of one ME Drive or ME Chest instead of wherever the network's priorities would send it. Inside the drive, a resource goes first into cells that already hold it, then into the others, each in slot order. Returns the amount moved.
+- `importItemToCell(filter, source, drive, slot)`, `importFluidToCell(filter, source, drive, slot)`: the same, into the one cell in `slot` of that drive (1-based, the `slot` that `getCells` and `getDrives` give). A slot outside the drive is an error.
+- `source` is the inventory to take from, given like `target` above. `drive` is either:
+  - the drive's `position`, `{x = ..., y = ..., z = ...}`, as `getDrives` and `getCells` return it. Not accepted when the server sets `exposeDrivePositions = false` (an error). On a network that spans dimensions, two drives at the same coordinates return `0, "DRIVE_NOT_UNIQUE"`
+  - the drive's custom name (rename it in an anvil or with a name press). A drive that has not been renamed has no custom name: its `name` in `getDrives` is just the block's name (`"ME Drive"`), which does not work here, so rename it or use its position. A name that more than one drive on the network carries returns `0, "DRIVE_NOT_UNIQUE"`
+- The cell's own partition and its type and byte limits still apply, so a cell partitioned to iron takes only iron, and a full cell takes nothing (the call returns what fitted). These methods never spill into other drives: what doesn't fit stays in the source.
+- Besides `NOT_CONNECTED` and `INVENTORY_NOT_FOUND`, they return `0` with `DRIVE_NOT_FOUND`, `DRIVE_NOT_UNIQUE`, `DRIVE_UNPOWERED` or `CELL_NOT_FOUND` (an empty slot, or a drive with no cells). They need `allowImport` and `allowDirectImport`.
+
+  ```lua
+  local me = peripheral.find("me_bridge")
+  -- put up to 64 iron from the chest above into the cell in slot 3 of the drive named "Ores"
+  local moved, err = me.importItemToCell({name = "minecraft:iron_ingot", count = 64}, "up", "Ores", 3)
+  print(moved, err)
+  -- anything from the chest above into whichever cells of that drive will take it
+  print(me.importItemToDrive({}, "up", {x = 10, y = 64, z = -3}))
+  ```
 
 ## Coming from Advanced Peripherals
 
 The Lua API is modelled on Advanced Peripherals' ME Bridge, and method names and argument order match where the two overlap. Porting a script is usually a small edit, but it isn't a drop-in replacement:
 
 - The crafting event is `me_crafting` (AP uses `ae_crafting`). `craftItem` returns a number, not a job object.
-- `getResources` and `getResource` have no Advanced Peripherals counterpart.
+- `getResources` and `getResource` have no Advanced Peripherals counterpart, and neither do the import methods that target one drive or cell (`importItemToDrive`, `importItemToCell` and the fluid versions).
 - Unnamed crafting CPUs are reported as `CPU #n` here, where AP reports `Unnamed`.
 - AP filters accept `type = "chemical"` and error on unknown types. Here `type` is `"item"`, `"fluid"` or a key type id (for example the id of a chemical add-on's key type), and unknown values just match nothing.
 - There are no `fingerprint` or `components` filters, and entries have no `tags`, `fingerprint` or `components` fields.
@@ -217,6 +233,7 @@ This mod shares no code with Advanced Peripherals and isn't affiliated with it.
 |---|---|---|
 | `enabled` | true | master switch |
 | `allowExport`, `allowImport`, `allowCrafting`, `allowCancel` | true | turn single features off |
+| `allowDirectImport` | true | turns off `importItemToDrive`, `importFluidToDrive`, `importItemToCell` and `importFluidToCell`; they also need `allowImport` |
 | `allowOnCables` | true | set false so only full AE2 blocks work, not cables and parts |
 | `allowFluxControl` | true | turns off `setFluxMode` and `setFluxFastMode`; `getFluxMode` is read-only and stays on |
 | `allowNetworkInfo` | true | turns off `getDrives`, `getCells`, `getStorageInfo` and the storage capacity methods, `getChannelInfo`, `getDevices`, `getPatterns`, `getPatternCapacity` and `getPendingRequests` |
@@ -227,7 +244,7 @@ AE2 has no access control of its own. Anyone who can place a computer next to a 
 
 `allowFluxControl` matters for the same reason as `allowExport`: switching a Flux Accessor to `output` or `both` lets neighbouring blocks pull FE out of the network. A server that turns off `allowExport` probably wants `allowFluxControl` off as well.
 
-The network info methods (`allowNetworkInfo`) are read-only but they show how the network is built: what is in each cell, how many devices of each kind there are and what is being crafted. `getDrives` and `getCells` also return the coordinates of every drive and ME Chest, and they can be read from any block of the network, including one on the far side of a quantum bridge or a P2P tunnel, so someone who can reach any part of your network can learn where your storage is. `exposeDrivePositions` defaults to true on purpose, because Advanced Peripherals returns positions too and scripts ported from it expect them. On a public server, set `exposeDrivePositions = false`, and `allowNetworkInfo = false` if you don't want any of this readable.
+The network info methods (`allowNetworkInfo`) are read-only but they show how the network is built: what is in each cell, how many devices of each kind there are and what is being crafted. `getDrives` and `getCells` also return the coordinates of every drive and ME Chest, and they can be read from any block of the network, including one on the far side of a quantum bridge or a P2P tunnel, so someone who can reach any part of your network can learn where your storage is. `exposeDrivePositions` defaults to true on purpose, because Advanced Peripherals returns positions too and scripts ported from it expect them. On a public server, set `exposeDrivePositions = false`, and `allowNetworkInfo = false` if you don't want any of this readable. The direct import methods (`importItemToDrive`, `importItemToCell` and the fluid versions) also give some of it away whatever `allowNetworkInfo` says: they confirm whether a drive name exists, how many cell slots a drive has and which slots are empty. Set `allowDirectImport = false` as well to close that.
 
 ## Building
 

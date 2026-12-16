@@ -17,6 +17,7 @@ import appeng.api.storage.cells.IBasicCellItem;
 import appeng.api.storage.cells.StorageCell;
 import appeng.helpers.patternprovider.PatternContainer;
 import com.mojang.logging.LogUtils;
+import dan200.computercraft.api.lua.LuaException;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.Nameable;
 import net.minecraft.world.item.Item;
@@ -189,6 +190,51 @@ final class NetworkInfo {
         p.put("y", be.getBlockPos().getY());
         p.put("z", be.getBlockPos().getZ());
         return p;
+    }
+
+    /** A drive found by findDrive, or the status string saying why there is none. */
+    record DriveLookup(IChestOrDrive drive, String status) {}
+
+    /**
+     * The drive or ME chest on the grid that id names: a {x, y, z} table (a position as getDrives
+     * returns it) or a string, the custom name the drive was given in an anvil or name press. A
+     * position is refused while exposeDrivePositions is off, so it cannot be used to probe where
+     * the storage is. A name or position that more than one drive matches is DRIVE_NOT_UNIQUE.
+     */
+    static DriveLookup findDrive(IGrid grid, Object id) throws LuaException {
+        if (id instanceof String name) {
+            IChestOrDrive found = null;
+            for (IChestOrDrive d : drives(grid)) {
+                if (d instanceof BlockEntity be && be instanceof Nameable n && n.hasCustomName()
+                        && n.getCustomName() != null && name.equals(n.getCustomName().getString())) {
+                    if (found != null) return new DriveLookup(null, "DRIVE_NOT_UNIQUE");
+                    found = d;
+                }
+            }
+            return found == null ? new DriveLookup(null, "DRIVE_NOT_FOUND") : new DriveLookup(found, null);
+        }
+        if (id instanceof Map<?, ?> t) {
+            if (!Config.EXPOSE_DRIVE_POSITIONS.get()) {
+                throw new LuaException("drive positions are hidden on this server (exposeDrivePositions = false); name the drive and pass its name");
+            }
+            int x = coord(t, "x"), y = coord(t, "y"), z = coord(t, "z");
+            // A grid can span dimensions (quantum bridge), so two drives can share coordinates.
+            IChestOrDrive found = null;
+            for (IChestOrDrive d : drives(grid)) {
+                if (d instanceof BlockEntity be && be.getBlockPos().getX() == x
+                        && be.getBlockPos().getY() == y && be.getBlockPos().getZ() == z) {
+                    if (found != null) return new DriveLookup(null, "DRIVE_NOT_UNIQUE");
+                    found = d;
+                }
+            }
+            return found == null ? new DriveLookup(null, "DRIVE_NOT_FOUND") : new DriveLookup(found, null);
+        }
+        throw new LuaException("drive must be a position {x=, y=, z=} or the drive's custom name");
+    }
+
+    private static int coord(Map<?, ?> t, String k) throws LuaException {
+        if (t.get(k) instanceof Number n && n.doubleValue() == Math.floor(n.doubleValue())) return n.intValue();
+        throw new LuaException("drive position needs whole numbers x, y and z");
     }
 
     static List<Object> drivesInfo(IGrid grid) {
