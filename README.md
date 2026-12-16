@@ -215,6 +215,13 @@ It also defrags: every 5 minutes, or when you touch the bottom line of the monit
 
 Settings (sides, refresh, defrag interval, defrag on or off) are at the top of the file. It needs a mod version with `getCellContents` and `moveBetweenCells`, and these server settings, all on by default: `allowNetworkInfo`, `allowCellMove` for the defrag, and `exposeDrivePositions`, because it names cells by their drive's position.
 
+It can also offload into drawers (Functional Storage or any other block with an inventory): every 5 minutes, or when you touch `[offload]`, it moves items out of the cells into drawers that already hold them, never more than fits. Setup:
+
+- At each drawer controller, a computer next to the controller with an ender modem, running [`examples/drawer_relay.lua`](examples/drawer_relay.lua) as `startup.lua`. It scans the drawers every 30 seconds and tells the dashboard, for each item, how many are stored and how many fit. A modem placed on the controller itself does nothing: CC only reaches blocks next to a computer or on a wired modem network.
+- An ender modem on the dashboard computer (`modemSide`, `right` by default).
+- `offloadTarget`: the peripheral name of an inventory that leads to the drawers, normally an ME Interface of the network the drawers are on, attached to the dashboard computer with a wired modem and cable (its name looks like `ae2:interface_0`). Do not put that interface next to a block of the bridge's own network: adjacent AE2 blocks join their networks. On the drawers' network, give the storage buses on the drawer controllers the highest priority, so AE2 puts the items into the drawers and not somewhere else.
+- It needs `allowExport`. Items with components (enchanted, damaged, named) are left in the cells, because `exportItem` matches by name and could pick a different variant than the drawer holds. If the bridge's network can itself see the drawers' network (a storage bus onto it), `exportItem` may take the items from there instead of from the cells, so the offload would just move things in a circle: keep the drives' network separate.
+
 On the computer:
 
 ```

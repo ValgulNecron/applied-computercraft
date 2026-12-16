@@ -7,12 +7,20 @@
 --
 -- Shows, per storage type (items, fluids, add-on types): bytes used and free,
 -- types used and free, a map of every drive and cell, and a usage history graph.
--- Defrag: every few minutes (or when you touch the bottom line of the monitor)
+-- Defrag: every few minutes (or when you touch [defrag] on the bottom line)
 -- it finds resources spread over several cells and gathers each into as few
 -- cells as possible. Every cell holding a type pays bytesPerType for it, so
 -- this frees bytes and type slots. Needs a mod version with getCellContents
 -- and moveBetweenCells, and these server settings (all on by default):
--- allowNetworkInfo, allowCellMove and exposeDrivePositions.
+-- allowNetworkInfo, allowCellMove, allowExport and exposeDrivePositions.
+--
+-- Offload (optional): moves items out of the cells into drawers that already
+-- hold them. Each drawer controller needs a computer next to it running
+-- examples/drawer_relay.lua with an ender modem; this computer needs an ender
+-- modem too (modemSide). The items are exported into an inventory that leads
+-- to the drawers, normally an ME Interface of the network the drawers are on,
+-- reached through a wired modem (offloadTarget, its peripheral name). Only
+-- items a drawer already holds are sent, and only as many as fit.
 
 local CONFIG = {
   bridgeSide = "left",    -- where the AE2 block is; falls back to peripheral.find
@@ -23,6 +31,14 @@ local CONFIG = {
   defrag = true,          -- automatic defrag on or off
   defragEvery = 300,      -- seconds between automatic defrag runs
   maxMovesPerRun = 64,    -- moves per defrag run, so a run never takes long
+
+  offload = true,         -- move items from the cells into drawers that hold them
+  offloadEvery = 300,     -- seconds between automatic offload runs
+  offloadTarget = "ae2:interface_0", -- where exported items go (see the top of the file)
+  modemSide = "right",    -- ender modem, to talk to the drawer relays
+  relayProtocol = "appliedcc_drawers",
+  relayTimeout = 3,       -- seconds to wait for relay answers
+  maxExportsPerRun = 64,  -- exportItem calls per offload run
 }
 
 -- ---------------------------------------------------------------- peripherals
@@ -221,7 +237,7 @@ end
 
 -- ---------------------------------------------------------------- defrag
 
-local defragStatus = { text = "waiting", last = nil }
+local defragStatus = { text = "idle", last = nil }
 
 -- Gathers each resource that sits in several cells into as few cells as
 -- possible: the cell holding the most of it takes from the one holding the
@@ -290,11 +306,109 @@ local function defrag(onProgress)
   return { spread = #work, merged = merged, moves = moves, moved = moved }
 end
 
+-- ---------------------------------------------------------------- offload
+
+local offloadStatus = { text = "idle", last = nil }
+local modemOpen = false
+
+local function openModem()
+  if modemOpen then return true end
+  local side = CONFIG.modemSide
+  if not (side and peripheral.hasType(side, "modem")) then
+    local m = peripheral.find("modem", function(_, m) return m.isWireless() end)
+    side = m and peripheral.getName(m)
+  end
+  if not side then return false end
+  rednet.open(side)
+  modemOpen = true
+  return true
+end
+
+-- Asks every relay what its drawers hold. Returns item name -> free space
+-- (limit - count, summed over all relays), and how many relays answered.
+-- Note: rednet.receive drops other events while it waits.
+local function drawerSpace()
+  rednet.broadcast({ type = "list" }, CONFIG.relayProtocol)
+  local free, answered, seen = {}, 0, {}
+  local deadline = os.clock() + CONFIG.relayTimeout
+  while true do
+    local left = deadline - os.clock()
+    if left <= 0 then break end
+    local id, msg = rednet.receive(CONFIG.relayProtocol, left)
+    if not id then break end
+    if not seen[id] and type(msg) == "table" and msg.type == "list" and type(msg.items) == "table" then
+      seen[id] = true
+      answered = answered + 1
+      for name, e in pairs(msg.items) do
+        if type(name) == "string" and type(e) == "table" and type(e.count) == "number" and type(e.limit) == "number" then
+          free[name] = (free[name] or 0) + math.max(0, e.limit - e.count)
+        end
+      end
+    end
+  end
+  return free, answered
+end
+
+-- What the cells hold, per item name, leaving out items with components
+-- (enchantments, damage...): exportItem matches by name only, so it could
+-- pick a different variant than the drawer holds.
+local function cellItems()
+  local ok, drives = pcall(me.getDrives)
+  if not ok or not drives then return nil, "network not readable" end
+  local amounts = {}
+  for _, d in ipairs(drives) do
+    if d.powered and d.position then
+      for _, c in ipairs(d.cells) do
+        if c.type == "item" and (c.usedTypes or 0) > 0 then
+          local okc, contents = pcall(me.getCellContents, d.position, c.slot)
+          if okc and contents then
+            for _, s in ipairs(contents) do
+              if not s.hasComponents then amounts[s.name] = (amounts[s.name] or 0) + s.count end
+            end
+          end
+        end
+      end
+    elseif d.powered then
+      return nil, "drive positions hidden (exposeDrivePositions)"
+    end
+  end
+  return amounts
+end
+
+local function offload()
+  if not openModem() then return nil, "no ender modem" end
+  local free, answered = drawerSpace()
+  if answered == 0 then return nil, "no relay answered" end
+  local amounts, err = cellItems()
+  if not amounts then return nil, err end
+  local calls, moved, kinds = 0, 0, 0
+  for name, have in pairs(amounts) do
+    local want = math.min(have, free[name] or 0)
+    local movedThis = 0
+    while want > 0 and calls < CONFIG.maxExportsPerRun do
+      local ok, n, status = pcall(me.exportItem, { name = name, count = want }, CONFIG.offloadTarget)
+      calls = calls + 1
+      if not ok then return nil, tostring(n) end
+      if status == "INVENTORY_NOT_FOUND" then return nil, "offloadTarget not found" end
+      if not n or n <= 0 then break end
+      want = want - n
+      movedThis = movedThis + n
+    end
+    if movedThis > 0 then
+      kinds = kinds + 1
+      moved = moved + movedThis
+    end
+    if calls >= CONFIG.maxExportsPerRun then break end
+  end
+  return { relays = answered, kinds = kinds, moved = moved }
+end
+
 -- ---------------------------------------------------------------- main loop
 
 local history = {}
 local lastSample = 0
 local nextDefrag = now() + 10
+local nextOffload = now() + 20
 local data, dataErr
 
 local function draw()
@@ -351,19 +465,19 @@ local function draw()
     end
   end
 
-  -- footer
-  local left
-  if not CONFIG.defrag then
-    left = " Defrag off"
-  elseif defragStatus.text == "running" then
-    left = " Defrag running..."
-  else
-    left = (" Defrag in %ds"):format(math.max(0, math.floor(nextDefrag - now())))
-    if defragStatus.last then left = left .. " | " .. defragStatus.last end
+  -- footer: one status per job, then the two buttons
+  local function status(name, on, running, nextAt, last)
+    if running then return name .. " running..." end
+    if not on then return name .. " off" .. (last and (": " .. last) or "") end
+    local t = (" %s %ds"):format(name, math.max(0, math.floor(nextAt - now())))
+    return t .. (last and (": " .. last) or "")
   end
+  local text = status("D", CONFIG.defrag, defragStatus.text == "running", nextDefrag, defragStatus.last)
+    .. " |" .. status("O", CONFIG.offload, offloadStatus.text == "running", nextOffload, offloadStatus.last)
   put(1, H, (" "):rep(W), colors.white, colors.gray)
-  put(1, H, left:sub(1, W - 11), colors.white, colors.gray)
-  put(W - 9, H, "[defrag]", colors.black, colors.lightGray)
+  put(1, H, text:sub(1, W - 19), colors.white, colors.gray)
+  put(W - 18, H, "[defrag]", colors.black, colors.lightGray)
+  put(W - 9, H, "[offload]", colors.black, colors.lightGray)
 
   win.setVisible(true)
 end
@@ -376,15 +490,28 @@ local function runDefrag()
   end)
   if result then
     if result.spread == 0 then
-      defragStatus.last = "nothing to defrag"
+      defragStatus.last = "clean"
     else
-      defragStatus.last = ("%d types merged, %d moves"):format(result.spread, result.moves)
+      defragStatus.last = ("%d merged"):format(result.spread)
     end
   else
-    defragStatus.last = "error: " .. tostring(err)
+    defragStatus.last = tostring(err)
   end
   defragStatus.text = "idle"
   nextDefrag = now() + CONFIG.defragEvery
+end
+
+local function runOffload()
+  offloadStatus.text = "running"
+  draw()
+  local result, err = offload()
+  if result then
+    offloadStatus.last = result.moved > 0 and (fmt(result.moved) .. " sent") or "nothing to send"
+  else
+    offloadStatus.last = tostring(err)
+  end
+  offloadStatus.text = "idle"
+  nextOffload = now() + CONFIG.offloadEvery
 end
 
 local timer = os.startTimer(0)
@@ -401,16 +528,24 @@ while true do
       runDefrag()
       data, dataErr = scan()
     end
+    if CONFIG.offload and data and now() >= nextOffload then
+      runOffload()
+      data, dataErr = scan()
+    end
     draw()
     timer = os.startTimer(CONFIG.refresh)
-  elseif ev == "monitor_touch" and c == H then
-    runDefrag()
+  elseif ev == "monitor_touch" and c == H and b >= W - 18 then
+    if b >= W - 9 then runOffload() else runDefrag() end
     data, dataErr = scan()
     draw()
+    -- the run may have swallowed the pending refresh timer (peripheral calls
+    -- and rednet.receive drop other events while they wait), so start a new one
+    timer = os.startTimer(CONFIG.refresh)
   elseif ev == "monitor_resize" then
     mon.setTextScale(CONFIG.textScale)
     W, H = mon.getSize()
     win = window.create(mon, 1, 1, W, H, false)
     draw()
+    timer = os.startTimer(CONFIG.refresh)
   end
 end
