@@ -38,7 +38,8 @@ local CONFIG = {
   offloadEvery = 300,     -- seconds between automatic offload runs
   offloadTarget = "front", -- see the top of the file; "top" and "bottom" mean up and down from the AE block, so use another side
   relayTimeout = 3,       -- seconds to wait for relay answers
-  maxExportsPerRun = 64,  -- exportItem calls per offload run
+  maxExportsPerRun = 512, -- exportItem calls per offload run; an ME Interface takes about 9 stacks per call
+  fullRetries = 5,        -- when the target is full, wait a tick and try again this many times
 
   -- Which computers to talk to, by id (the "id" command shows it). Empty means
   -- any. On a multiplayer server fill these in, or two players' scripts mix up
@@ -281,7 +282,7 @@ local function cellItems()
   return amounts
 end
 
-local function offload()
+local function offload(onProgress)
   local free, answered = drawerSpace()
   if answered == 0 then return nil, "no relay answered" .. (#CONFIG.relayIds > 0 and " (check relayIds)" or "") end
   local amounts, err = cellItems()
@@ -289,15 +290,24 @@ local function offload()
   local calls, moved, kinds = 0, 0, 0
   for name, have in pairs(amounts) do
     local want = math.min(have, free[name] or 0)
-    local movedThis = 0
+    local movedThis, fullTries = 0, 0
     while want > 0 and calls < CONFIG.maxExportsPerRun do
       local ok, n, status = pcall(me.exportItem, { name = name, count = want }, CONFIG.offloadTarget)
       calls = calls + 1
       if not ok then return nil, tostring(n) end
       if status == "INVENTORY_NOT_FOUND" then return nil, "offloadTarget not found" end
-      if not n or n <= 0 then break end
+      if status == "TARGET_FULL" and fullTries < CONFIG.fullRetries then
+        -- an ME Interface empties its buffer into its network every tick: wait for that
+        fullTries = fullTries + 1
+        sleep(0.05)
+      elseif not n or n <= 0 then
+        break
+      else
+        fullTries = 0
+      end
       want = want - n
       movedThis = movedThis + n
+      if onProgress and calls % 64 == 0 then onProgress(moved + movedThis) end
     end
     if movedThis > 0 then
       kinds = kinds + 1
@@ -380,7 +390,11 @@ end
 local function runOffload()
   offloadStatus.text = "running"
   send()
-  local result, err = offload()
+  local result, err = offload(function(sent)
+    -- a long run keeps the dashboards up to date instead of going quiet
+    offloadStatus.last = fmt(sent) .. " sent so far"
+    send()
+  end)
   if result then
     offloadStatus.last = result.moved > 0 and (fmt(result.moved) .. " sent") or "nothing to send"
   else
