@@ -33,6 +33,8 @@ local CONFIG = {
   maxMovesPerRun = 64,    -- moves per defrag run, so a run never takes long
 
   offload = false,        -- move items from the cells into drawers that hold them (set true once the relays run)
+  drawers = true,         -- ask the drawer relays for their fill and show it on the dashboard
+  drawerEvery = 30,       -- seconds between those questions (each waits up to relayTimeout)
   offloadEvery = 300,     -- seconds between automatic offload runs
   offloadTarget = "front", -- see the top of the file; "top" and "bottom" mean up and down from the AE block, so use another side
   relayTimeout = 3,       -- seconds to wait for relay answers
@@ -220,6 +222,9 @@ local offloadStatus = { text = "idle", last = nil }
 -- Asks every relay what its drawers hold. Returns item name -> free space
 -- (limit - count, summed over all relays), and how many relays answered.
 -- Note: rednet.receive drops other events while it waits.
+-- Per relay id: { label, stored, capacity, kinds, time } from its last answer.
+local relays = {}
+
 local function drawerSpace()
   rednet.broadcast({ type = "list" }, CONFIG.relayProtocol)
   local free, answered, seen = {}, 0, {}
@@ -232,11 +237,16 @@ local function drawerSpace()
     if not seen[id] and allowed(CONFIG.relayIds, id) and type(msg) == "table" and msg.type == "list" and type(msg.items) == "table" then
       seen[id] = true
       answered = answered + 1
+      local r = { label = tostring(msg.label or ("relay " .. id)), stored = 0, capacity = 0, kinds = 0, time = now() }
       for name, e in pairs(msg.items) do
         if type(name) == "string" and type(e) == "table" and type(e.count) == "number" and type(e.limit) == "number" then
           free[name] = (free[name] or 0) + math.max(0, e.limit - e.count)
+          r.stored = r.stored + e.count
+          r.capacity = r.capacity + math.max(e.limit, e.count)
+          r.kinds = r.kinds + 1
         end
       end
+      relays[id] = r
     end
   end
   return free, answered
@@ -301,6 +311,7 @@ end
 
 local nextDefrag = now() + 10
 local nextOffload = now() + 20
+local nextDrawers = now() + 3
 local data, dataErr
 
 -- What the dashboard needs, without the cell contents.
@@ -321,6 +332,18 @@ local function stats()
   local t = now()
   msg.defrag = { on = CONFIG.defrag, running = defragStatus.text == "running", inSec = math.max(0, math.floor(nextDefrag - t)), last = defragStatus.last }
   msg.offload = { on = CONFIG.offload, running = offloadStatus.text == "running", inSec = math.max(0, math.floor(nextOffload - t)), last = offloadStatus.last }
+  if CONFIG.drawers or CONFIG.offload then
+    -- relays that answered in the last 5 minutes, sorted by label; stale = missed the last two questions
+    local list = {}
+    for id, r in pairs(relays) do
+      if t - r.time <= 300 then
+        list[#list + 1] = { id = id, label = r.label, stored = r.stored, capacity = r.capacity, kinds = r.kinds,
+                            stale = t - r.time > 2 * CONFIG.drawerEvery + CONFIG.relayTimeout }
+      end
+    end
+    table.sort(list, function(x, y) return x.label < y.label end)
+    msg.drawers = list
+  end
   return msg
 end
 
@@ -375,6 +398,10 @@ while true do
     if CONFIG.defrag and data and now() >= nextDefrag then
       runDefrag()
       data, dataErr = scan()
+    end
+    if CONFIG.drawers and now() >= nextDrawers then
+      drawerSpace()
+      nextDrawers = now() + CONFIG.drawerEvery
     end
     if CONFIG.offload and data and now() >= nextOffload then
       runOffload()

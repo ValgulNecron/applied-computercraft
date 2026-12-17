@@ -17,6 +17,7 @@ local CONFIG = {
   textScale = 0.5,
   historyEvery = 30,      -- seconds between graph samples
   staleAfter = 20,        -- seconds without news from the worker before saying so
+  relayRows = 4,          -- at most this many per-relay drawer lines (0 = summary only)
 }
 
 local mon
@@ -147,7 +148,7 @@ end
 
 -- Column chart of overall byte usage, three steps per character row using the
 -- 2x3 drawing characters (143 = bottom third shown, 131 = bottom two thirds).
-local function drawHistory(top, rows, history)
+local function drawHistory(top, rows, history, marks)
   local axisW = 5
   local width = W - axisW
   put(1, top, "100%", colors.gray)
@@ -169,6 +170,11 @@ local function drawHistory(top, rows, history)
       elseif r == rows - 1 then
         ch, f = "_", "7"
       end
+      -- drawer fill as a line of dashes over the columns
+      local m = marks and marks[start + col - 1]
+      if m and m >= 0 and r == rows - 1 - math.min(rows - 1, math.floor(m * rows)) then
+        ch, f = "-", "0"
+      end
       text[col], fg[col], bg[col] = ch, f, b
     end
     win.setCursorPos(axisW + 1, top + r)
@@ -176,9 +182,31 @@ local function drawHistory(top, rows, history)
   end
 end
 
+-- ---------------------------------------------------------------- drawers
+
+local function drawerTotals(list)
+  local stored, capacity, kinds, live = 0, 0, 0, 0
+  for _, r in ipairs(list) do
+    stored, capacity, kinds = stored + r.stored, capacity + r.capacity, kinds + r.kinds
+    if not r.stale then live = live + 1 end
+  end
+  return stored, capacity, kinds, live
+end
+
+-- One line: label, bar of stored / capacity, then the numbers.
+local function drawDrawerLine(y, label, stored, capacity, color, labelColor, right)
+  local labelW, rightW = 7, 17
+  local barW = W - labelW - rightW - 1
+  put(1, y, label:sub(1, labelW - 1), labelColor)
+  local f = frac(stored, capacity)
+  bar(labelW + 1, y, barW, f, color or fillColor(f))
+  put(labelW + barW + 2, y, (right or (fmt(stored) .. "/" .. fmt(capacity))):sub(1, rightW - 1), colors.lightGray)
+end
+
 -- ---------------------------------------------------------------- main loop
 
 local history = {}
+local drawerHistory = {}  -- drawer fill, sampled with history (nil where unknown)
 local lastSample = 0
 local data          -- the last stats message from the worker
 local workerId      -- who sent it
@@ -227,11 +255,42 @@ local function draw()
       y = y + 3
     end
 
+    -- drawers: a summary line, then up to relayRows lines, one per relay
+    local relays = data.drawers or {}
+    if #relays > 0 and y <= H - 6 then
+      local stored, capacity, kinds, live = drawerTotals(relays)
+      drawDrawerLine(y, "Drawer", stored, capacity, nil, colors.lime,
+        (fmt(stored) .. "/" .. fmt(capacity) .. " " .. kinds .. "t"))
+      y = y + 1
+      -- how many relays answered, in the label column of the first relay line
+      put(1, y, ("%d/%d"):format(live, #relays), live < #relays and colors.red or colors.gray)
+      local rows = math.min(CONFIG.relayRows, #relays, math.max(0, H - 8 - y))
+      for i = 1, rows do
+        local r = relays[i]
+        local yy = y + i - 1
+        local labelW = 7
+        local barW = W - labelW - 17 - 1
+        if r.stale then
+          put(labelW + 1, yy, ("%s: no answer"):format(r.label):sub(1, W - labelW), colors.red)
+        else
+          local f = frac(r.stored, r.capacity)
+          local name = r.label:sub(1, barW)
+          local fillN = math.floor(f * barW + 0.5)
+          local text = (name .. (" "):rep(barW)):sub(1, barW)
+          win.setCursorPos(labelW + 1, yy)
+          win.blit(text, ("0"):rep(barW), hex(fillColor(f)):rep(fillN) .. hex(colors.gray):rep(barW - fillN))
+          put(labelW + barW + 2, yy, (("%d%% %s"):format(math.floor(f * 100 + 0.5), fmt(r.capacity - r.stored) .. " free")):sub(1, 16), colors.lightGray)
+        end
+      end
+      y = y + math.max(1, rows) + 1
+    end
+
     -- rows y .. H-1 are left: the drive map (a heading plus one row per
-    -- drive), then the graph (a heading plus 3 to 10 rows)
+    -- drive), then the graph (a heading plus 3 to H/4 rows, at least 10 when there is room)
     local drives = data.drives or {}
     local avail = H - y
-    local graphRows = math.min(10, avail - (1 + #drives) - 2)
+    local graphMax = math.max(10, math.floor(H / 4)) -- taller graph on big monitors
+    local graphRows = math.min(graphMax, avail - (1 + #drives) - 2)
     if graphRows < 3 then graphRows = avail >= 10 and 4 or 0 end
     local mapRows = avail - 1 - (graphRows > 0 and graphRows + 2 or 0)
     if mapRows > 0 then
@@ -250,7 +309,10 @@ local function draw()
     if graphRows >= 3 then
       local top = H - graphRows
       put(1, top - 1, ("Usage, one column per %ds"):format(CONFIG.historyEvery), colors.yellow)
-      drawHistory(top, graphRows, history)
+      drawHistory(top, graphRows, history, drawerHistory)
+      local hasDrawers = false
+      for _, m in pairs(drawerHistory) do if m >= 0 then hasDrawers = true break end end
+      if hasDrawers then put(W - 15, top - 1, "--- = drawers", colors.white) end
     end
   end
 
@@ -273,7 +335,17 @@ while true do
     if b.offload and not b.offload.running and pending == "O" then pending = nil end
     if b.total and now() - lastSample >= CONFIG.historyEvery then
       history[#history + 1] = frac(b.used, b.total)
-      while #history > 200 do table.remove(history, 1) end
+      local dl = b.drawers or {}
+      if #dl > 0 then
+        local st, cap = drawerTotals(dl)
+        drawerHistory[#history] = frac(st, cap)
+      else
+        drawerHistory[#history] = -1
+      end
+      while #history > 200 do
+        table.remove(history, 1)
+        table.remove(drawerHistory, 1)
+      end
       lastSample = now()
     end
     draw()
