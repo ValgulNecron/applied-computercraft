@@ -18,7 +18,14 @@ local CONFIG = {
   historyEvery = 30,      -- seconds between graph samples
   staleAfter = 20,        -- seconds without news from the worker before saying so
   relayRows = 4,          -- at most this many per-relay drawer lines (0 = summary only)
+  workerIds = {},         -- worker computer ids to listen to; empty = any (see the worker's dashboardIds)
 }
+
+local function allowed(list, id)
+  if #list == 0 then return true end
+  for _, v in ipairs(list) do if v == id then return true end end
+  return false
+end
 
 local mon
 if CONFIG.monitorSide and peripheral.isPresent(CONFIG.monitorSide) and peripheral.hasType(CONFIG.monitorSide, "monitor") then
@@ -329,7 +336,7 @@ end
 local timer = os.startTimer(0)
 while true do
   local ev, a, b, c = os.pullEvent()
-  if ev == "rednet_message" and c == CONFIG.protocol and type(b) == "table" and b.type == "stats" then
+  if ev == "rednet_message" and c == CONFIG.protocol and type(b) == "table" and b.type == "stats" and allowed(CONFIG.workerIds, a) then
     data, workerId, lastHeard = b, a, now()
     if b.defrag and not b.defrag.running and pending == "D" then pending = nil end
     if b.offload and not b.offload.running and pending == "O" then pending = nil end

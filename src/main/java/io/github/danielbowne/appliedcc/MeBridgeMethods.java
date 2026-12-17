@@ -592,23 +592,30 @@ public final class MeBridgeMethods implements GenericPeripheral {
                 // measure what it really took, so only the rest goes back to the source.
                 long before = amountIn(dst, key);
                 long put = 0;
-                RuntimeException failure = null;
                 try {
                     put = dst.insert(key, taken, Actionable.MODULATE, as);
                 } catch (RuntimeException e) {
-                    failure = e;
                     long after = amountIn(dst, key);
-                    put = before < 0 || after < 0 ? 0 : Math.max(0, Math.min(taken, after - before));
+                    if (before < 0 || after < 0) {
+                        // Deliberate: when the destination cannot be read, assume it kept nothing and
+                        // hand everything back. That can duplicate, never lose; say so for the admin.
+                        LOG.warn("moveBetweenCells: a cell threw and could not be read; up to {} x {} may now exist twice",
+                                taken, key.getId());
+                    } else {
+                        put = Math.max(0, Math.min(taken, after - before));
+                    }
+                    throw e;
+                } finally {
+                    // runs for any Throwable, so an Error from a cell still hands back or logs
+                    long left = taken - put;
+                    if (left > 0) handBack(key, left, src, network, as);
                 }
-                long left = taken - put;
-                if (left > 0) handBack(key, left, src, network, as);
                 moved += put;
                 remaining -= put;
-                if (failure != null) throw failure;
             }
         } catch (RuntimeException e) {
-            // A broken (add-on) cell: anything mid-move was handed back by the finally above;
-            // report what did move, with a status, instead of a raw Java error.
+            // A broken (add-on) cell: the shortfall of the move it broke was handed back by the
+            // finally above; report what did move, with a status, instead of a raw Java error.
             LOG.warn("moveBetweenCells: a cell threw after {} moved", moved, e);
             return MethodResult.of(moved, "ERROR: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
         }

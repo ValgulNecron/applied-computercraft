@@ -14,7 +14,14 @@ local CONFIG = {
   inventory = nil,              -- peripheral name of the controller; nil = find it
   protocol = "appliedcc_drawers",
   refresh = 30,                 -- seconds between drawer scans
+  workerIds = {},               -- worker computer ids to answer; empty = any (stops cross-talk, not attacks)
 }
+
+local function allowed(list, id)
+  if #list == 0 then return true end
+  for _, v in ipairs(list) do if v == id then return true end end
+  return false
+end
 
 local function findInventory()
   if CONFIG.inventory then return peripheral.wrap(CONFIG.inventory), CONFIG.inventory end
@@ -83,7 +90,7 @@ end
 local function responder()
   while true do
     local id, msg = rednet.receive(CONFIG.protocol)
-    if type(msg) == "table" and msg.type == "list" then
+    if type(msg) == "table" and msg.type == "list" and allowed(CONFIG.workerIds, id) then
       rednet.send(id, { type = "list", label = label, items = snapshot.items, time = snapshot.time }, CONFIG.protocol)
       answered, lastAsker = answered + 1, id
     end

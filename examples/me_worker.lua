@@ -40,9 +40,10 @@ local CONFIG = {
   relayTimeout = 3,       -- seconds to wait for relay answers
   maxExportsPerRun = 64,  -- exportItem calls per offload run
 
-  -- Who to trust, by computer id (shown by the "id" command on each computer).
-  -- Empty means anyone: on a multiplayer server, fill these in, or any player
-  -- with an ender modem can start the jobs, read the stats or fake drawer space.
+  -- Which computers to talk to, by id (the "id" command shows it). Empty means
+  -- any. On a multiplayer server fill these in, or two players' scripts mix up
+  -- each other's stats and commands. This stops cross-talk, not attacks: rednet
+  -- sender ids can be faked.
   dashboardIds = {},      -- dashboards that get the stats and may send commands
   relayIds = {},          -- drawer relays whose answers count
   minCommandGap = 30,     -- seconds between runs started by a command
