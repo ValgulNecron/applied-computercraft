@@ -177,10 +177,14 @@ local function drawHistory(top, rows, history, marks)
       elseif r == rows - 1 then
         ch, f = "_", "7"
       end
-      -- drawer fill as a line of dashes over the columns
+      -- drawer fill as a line over the columns, at a third of a row's precision:
+      -- "_" sits at the bottom of a character, "-" in the middle, "\175" at the top
       local m = marks and marks[start + col - 1]
-      if m and m >= 0 and r == rows - 1 - math.min(rows - 1, math.floor(m * rows)) then
-        ch, f = "-", "0"
+      if m and m >= 0 then
+        local third = math.min(rows * 3 - 1, math.floor(m * rows * 3))
+        if r == rows - 1 - math.floor(third / 3) then
+          ch, f = ({ "_", "-", "\175" })[third % 3 + 1], "0"
+        end
       end
       text[col], fg[col], bg[col] = ch, f, b
     end
