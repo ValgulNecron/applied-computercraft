@@ -16,6 +16,7 @@ src/main/java/io/github/danielbowne/appliedcc/
   MeBridgeMethods.java  every Lua-visible method, filter parsing, export and import
   FluxControl.java      reflective access to AppliedFlux's Flux Accessor IO mode (optional dependency, no compile reference)
 src/main/templates/META-INF/neoforge.mods.toml   mod metadata, filled from gradle.properties
+examples/                   example CC programs (me_worker, me_dashboard, drawer_relay: dashboard, defrag, drawer offload); not in the jar
 .github/workflows/      build.yml (every push and PR), release-please.yml (push to main: release PR, then the release), release.yml (jar for a tag), curseforge.yml (CurseForge upload for a tag)
 release-please-config.json, .release-please-manifest.json   release-please settings and the last released version
 ```

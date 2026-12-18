@@ -19,6 +19,7 @@ import appeng.api.stacks.AEKey;
 import appeng.api.stacks.AEKeyType;
 import appeng.api.storage.AEKeyFilter;
 import appeng.api.storage.MEStorage;
+import appeng.api.storage.cells.StorageCell;
 import com.mojang.logging.LogUtils;
 import dan200.computercraft.api.lua.IArguments;
 import dan200.computercraft.api.lua.LuaException;
@@ -516,6 +517,288 @@ public final class MeBridgeMethods implements GenericPeripheral {
     }
 
     /**
+     * getCellContents(drive, slot) -> the resources stored in one cell, as getItems entries. Read
+     * from the cell itself, so it also answers for a drive that is not powered.
+     */
+    @LuaFunction(mainThread = true)
+    public MethodResult getCellContents(IInWorldGridNodeHost host, IArguments args) throws LuaException {
+        Object driveId = args.get(0);
+        int slot = cellSlot(args, 1);
+        IGrid grid = infoGrid(host);
+        if (grid == null) return notConnected(null);
+        NetworkInfo.DriveLookup found = findDrive(grid, driveId, slot);
+        if (found.drive() == null) return MethodResult.of(null, found.status());
+        StorageCell cell = found.drive().getOriginalCellInventory(slot - 1);
+        if (cell == null) return MethodResult.of(null, "CELL_NOT_FOUND");
+        ICraftingService cs = grid.getCraftingService();
+        Map<AEKey, String> names = new HashMap<>();
+        List<Object> out = new ArrayList<>();
+        try {
+            for (var e : cell.getAvailableStacks()) {
+                if (e.getLongValue() > 0) out.add(stack(e.getKey(), e.getLongValue(), cs, names));
+            }
+        } catch (RuntimeException e) {
+            LOG.debug("Reading the contents of cell slot {} failed", slot, e);
+            return MethodResult.of(null, "ERROR: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
+        }
+        return MethodResult.of(out);
+    }
+
+    /**
+     * moveBetweenCells(filter, fromDrive, fromSlot, toDrive, toSlot) -> amount moved. Moves what
+     * matches the filter from one cell straight into another, inside the network. With no count in
+     * the filter it moves everything that matches and fits. Each resource is extracted from the
+     * source cell, inserted into the destination, and any shortfall goes back to the source (or,
+     * failing that, into the network) in a finally.
+     */
+    @LuaFunction(mainThread = true)
+    public MethodResult moveBetweenCells(IInWorldGridNodeHost host, IArguments args) throws LuaException {
+        Config.require(Config.ALLOW_CELL_MOVE, "Moving between cells");
+        Filter f = Filter.req(args, 0, Long.MAX_VALUE);
+        Object fromId = args.get(1);
+        int fromSlot = cellSlot(args, 2);
+        Object toId = args.get(3);
+        int toSlot = cellSlot(args, 4);
+        IGrid grid = grid(host);
+        if (grid == null) return notConnected(0);
+        NetworkInfo.DriveLookup from = findDrive(grid, fromId, fromSlot);
+        if (from.drive() == null) return MethodResult.of(0, from.status());
+        NetworkInfo.DriveLookup to = findDrive(grid, toId, toSlot);
+        if (to.drive() == null) return MethodResult.of(0, to.status());
+        if (from.drive() == to.drive() && fromSlot == toSlot) throw new LuaException("source and destination are the same cell");
+        if (!from.drive().isPowered() || !to.drive().isPowered()) return MethodResult.of(0, "DRIVE_UNPOWERED");
+        MEStorage src = from.drive().getCellInventory(fromSlot - 1);
+        MEStorage dst = to.drive().getCellInventory(toSlot - 1);
+        if (src == null || dst == null) return MethodResult.of(0, "CELL_NOT_FOUND");
+        MEStorage network = grid.getStorageService().getInventory();
+        IActionSource as = IActionSource.ofMachine(() -> node(host));
+
+        long remaining = f.count;
+        long moved = 0;
+        try {
+            List<AEKey> keys = new ArrayList<>();
+            for (var e : src.getAvailableStacks()) {
+                if (e.getLongValue() > 0 && f.matches(e.getKey())) keys.add(e.getKey());
+            }
+            if (keys.isEmpty()) return MethodResult.of(0, "NOT_FOUND");
+            boolean anyAvail = false, anyRoom = false;
+            for (AEKey key : keys) {
+                if (remaining <= 0) break;
+                long avail = src.extract(key, remaining, Actionable.SIMULATE, as);
+                if (avail <= 0) continue;
+                anyAvail = true;
+                long fits = dst.insert(key, avail, Actionable.SIMULATE, as);
+                if (fits <= 0) continue;
+                anyRoom = true;
+                long taken = extractOrWarn("moveBetweenCells", src, key, fits, as);
+                if (taken <= 0) continue;
+                // If the insert throws, the destination may already have kept part of it:
+                // measure what it really took, so only the rest goes back to the source.
+                long before = amountIn(dst, key);
+                long put = 0;
+                try {
+                    put = dst.insert(key, taken, Actionable.MODULATE, as);
+                } catch (RuntimeException e) {
+                    long after = amountIn(dst, key);
+                    if (before < 0 || after < 0) {
+                        // Deliberate: when the destination cannot be read, assume it kept nothing and
+                        // hand everything back. That can duplicate, never lose; say so for the admin.
+                        LOG.warn("moveBetweenCells: a cell threw and could not be read; up to {} x {} may now exist twice",
+                                taken, key.getId());
+                    } else {
+                        put = Math.max(0, Math.min(taken, after - before));
+                    }
+                    moved += put; // what did move, so the ERROR return reports it
+                    throw e;
+                } finally {
+                    // runs for any Throwable, so an Error from a cell still hands back or logs
+                    long left = taken - put;
+                    if (left > 0) handBack(key, left, src, network, as);
+                }
+                moved += put;
+                remaining -= put;
+            }
+            if (moved == 0) return MethodResult.of(0, !anyAvail ? "NOT_FOUND" : !anyRoom ? "TARGET_FULL" : "NOTHING_MOVED");
+        } catch (RuntimeException e) {
+            // A broken (add-on) cell: the shortfall of the move it broke was handed back by the
+            // finally above; report what did move, with a status, instead of a raw Java error.
+            LOG.warn("moveBetweenCells: a cell threw after {} moved", moved, e);
+            return MethodResult.of(moved, "ERROR: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
+        }
+        return MethodResult.of(moved);
+    }
+
+    /**
+     * exportToNetwork(filter, target) -> amount moved. Moves what matches the filter out of this
+     * network and straight into the storage of another AE2 network, through one of its blocks next
+     * to the computer (an ME Interface, say). No buffer in between: the other network stores it at
+     * once, by its own priorities. Each resource is extracted here, inserted there, and any
+     * shortfall comes back into this network in a finally.
+     */
+    @LuaFunction(mainThread = true)
+    public MethodResult exportToNetwork(IInWorldGridNodeHost host, IComputerAccess computer, IArguments args) throws LuaException {
+        Config.require(Config.ALLOW_EXPORT, "Exporting");
+        Config.require(Config.ALLOW_NETWORK_TRANSFER, "Moving to another network");
+        Filter f = Filter.req(args, 0, DEFAULT_ITEM_COUNT);
+        String target = args.getString(1);
+        IGrid grid = grid(host);
+        if (grid == null) return notConnected(0);
+        IInWorldGridNodeHost other = resolveGridHost(host, computer, target);
+        if (other == null) return MethodResult.of(0, "NETWORK_NOT_FOUND");
+        // the same rule as for the bridge itself: with allowOnCables off, only full AE2 blocks
+        if (other instanceof IPartHost && !Config.ALLOW_ON_CABLES.get()) return MethodResult.of(0, "TARGET_NOT_ALLOWED");
+        IGridNode otherNode = node(other);
+        IGrid otherGrid;
+        try {
+            otherGrid = otherNode != null && otherNode.hasGridBooted() && otherNode.isActive() ? otherNode.getGrid() : null;
+        } catch (IllegalStateException destroyed) {
+            otherGrid = null;
+        }
+        if (otherGrid == null) return MethodResult.of(0, "TARGET_NOT_CONNECTED");
+        if (otherGrid == grid) return MethodResult.of(0, "SAME_NETWORK");
+
+        MEStorage here = grid.getStorageService().getInventory();
+        MEStorage there = otherGrid.getStorageService().getInventory();
+        IActionSource as = IActionSource.ofMachine(() -> node(host));
+        IActionSource otherAs = IActionSource.ofMachine(() -> node(other));
+
+        long remaining = f.count;
+        long moved = 0;
+        try {
+            List<AEKey> keys = new ArrayList<>();
+            for (var e : grid.getStorageService().getCachedInventory()) {
+                if (e.getLongValue() > 0 && f.matches(e.getKey())) keys.add(e.getKey());
+            }
+            if (keys.isEmpty()) return MethodResult.of(0, "NOT_FOUND");
+            boolean anyAvail = false, anyRoom = false;
+            for (AEKey key : keys) {
+                if (remaining <= 0) break;
+                long avail = here.extract(key, remaining, Actionable.SIMULATE, as);
+                if (avail <= 0) continue;
+                anyAvail = true;
+                long fits = there.insert(key, avail, Actionable.SIMULATE, otherAs);
+                if (fits <= 0) continue;
+                anyRoom = true;
+                long taken = extractOrWarn("exportToNetwork", here, key, fits, as);
+                if (taken <= 0) continue;
+                // If the insert throws, the other network may already have kept part of it:
+                // measure what it really took, so only the rest comes back.
+                long before = extractable(there, key, otherAs);
+                long put = 0;
+                boolean done = false, measured = false;
+                try {
+                    put = there.insert(key, taken, Actionable.MODULATE, otherAs);
+                    done = true;
+                } catch (RuntimeException e) {
+                    long after = extractable(there, key, otherAs);
+                    if (before >= 0 && after >= 0) {
+                        put = Math.max(0, Math.min(taken, after - before));
+                        measured = true;
+                    }
+                    moved += put;
+                    throw e;
+                } finally {
+                    if (!done && !measured) {
+                        // could not tell what the other network kept: hand all of it back,
+                        // which can duplicate but never lose
+                        LOG.warn("exportToNetwork: the other network threw; up to {} x {} may now exist twice", taken, key.getId());
+                    }
+                    long left = taken - put;
+                    if (left > 0) {
+                        long back = 0;
+                        try {
+                            back = here.insert(key, left, Actionable.MODULATE, as);
+                        } catch (RuntimeException e) {
+                            LOG.warn("exportToNetwork: returning {} x {} failed", left, key.getId(), e);
+                        }
+                        if (back < left) LOG.warn("exportToNetwork: {} x {} could not be returned and was lost", left - back, key.getId());
+                    }
+                }
+                moved += put;
+                remaining -= put;
+            }
+            if (moved == 0) return MethodResult.of(0, !anyAvail ? "NOT_FOUND" : !anyRoom ? "TARGET_FULL" : "NOTHING_MOVED");
+        } catch (RuntimeException e) {
+            LOG.warn("exportToNetwork: storage threw after {} moved", moved, e);
+            return MethodResult.of(moved, "ERROR: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
+        }
+        return MethodResult.of(moved);
+    }
+
+    /** The AE2 block named by target: a direction from this block, or a peripheral the computer sees. */
+    private static IInWorldGridNodeHost resolveGridHost(IInWorldGridNodeHost host, IComputerAccess computer, String target) {
+        String t = target.toLowerCase(Locale.ROOT);
+        Direction dir = switch (t) {
+            case "top" -> Direction.UP;
+            case "bottom" -> Direction.DOWN;
+            default -> Direction.byName(t);
+        };
+        BlockEntity found = null;
+        if (dir != null && host instanceof BlockEntity be && be.getLevel() != null) {
+            found = be.getLevel().getBlockEntity(be.getBlockPos().relative(dir));
+        } else {
+            IPeripheral p = computer.getAvailablePeripheral(target);
+            if (p != null && p.getTarget() instanceof BlockEntity be) found = be;
+        }
+        return found instanceof IInWorldGridNodeHost h ? h : null;
+    }
+
+    /** A MODULATE extract that, if it throws, logs what may have gone before rethrowing. */
+    private static long extractOrWarn(String what, MEStorage from, AEKey key, long amount, IActionSource as) {
+        try {
+            return from.extract(key, amount, Actionable.MODULATE, as);
+        } catch (RuntimeException e) {
+            LOG.warn("{}: taking {} x {} threw; part of it may be lost", what, amount, key.getId());
+            throw e;
+        }
+    }
+
+    /** How much of key a whole network would give up, or -1 if it cannot be read. */
+    private static long extractable(MEStorage storage, AEKey key, IActionSource as) {
+        try {
+            return storage.extract(key, Long.MAX_VALUE, Actionable.SIMULATE, as);
+        } catch (RuntimeException e) {
+            return -1;
+        }
+    }
+
+    /** How much of key the storage holds, or -1 if it cannot be read. */
+    private static long amountIn(MEStorage storage, AEKey key) {
+        try {
+            return storage.getAvailableStacks().get(key);
+        } catch (RuntimeException e) {
+            return -1;
+        }
+    }
+
+    /** Returns amount of key to the source cell, then to the network; logs whatever neither takes. */
+    private static void handBack(AEKey key, long amount, MEStorage src, MEStorage network, IActionSource as) {
+        long back = 0;
+        try {
+            back = src.insert(key, amount, Actionable.MODULATE, as);
+        } catch (RuntimeException e) {
+            LOG.warn("moveBetweenCells: returning {} x {} to the source cell failed", amount, key.getId(), e);
+        }
+        if (back < amount) {
+            try {
+                back += network.insert(key, amount - back, Actionable.MODULATE, as);
+            } catch (RuntimeException e) {
+                LOG.warn("moveBetweenCells: returning {} x {} to the network failed", amount - back, key.getId(), e);
+            }
+        }
+        if (back < amount) LOG.warn("moveBetweenCells: {} x {} could not be returned and was lost", amount - back, key.getId());
+    }
+
+    /** findDrive plus the slot range check shared by the cell methods (slot 0 means the whole drive). */
+    private static NetworkInfo.DriveLookup findDrive(IGrid grid, Object driveId, int slot) throws LuaException {
+        NetworkInfo.DriveLookup found = NetworkInfo.findDrive(grid, driveId);
+        if (found.drive() != null && slot > found.drive().getCellCount()) {
+            throw new LuaException("slot must be between 1 and " + found.drive().getCellCount() + " for this drive");
+        }
+        return found;
+    }
+
+    /**
      * importItemToDrive(filter, source, drive) -> amount moved. Like importItem, but everything goes
      * into the cells of one drive or ME chest instead of wherever the network's priorities send it.
      * drive is a position {x, y, z} as getDrives returns it, or the drive's custom name.
@@ -538,14 +821,14 @@ public final class MeBridgeMethods implements GenericPeripheral {
     @LuaFunction(mainThread = true)
     public MethodResult importItemToCell(IInWorldGridNodeHost host, IComputerAccess computer, IArguments args) throws LuaException {
         requireDirectImport();
-        return importDirect(host, computer, Filter.opt(args, 0, DEFAULT_ITEM_COUNT), args.getString(1), args.get(2), cellSlot(args),
+        return importDirect(host, computer, Filter.opt(args, 0, DEFAULT_ITEM_COUNT), args.getString(1), args.get(2), cellSlot(args, 3),
                 Capabilities.Item.BLOCK, r -> AEItemKey.of((ItemResource) r));
     }
 
     @LuaFunction(mainThread = true)
     public MethodResult importFluidToCell(IInWorldGridNodeHost host, IComputerAccess computer, IArguments args) throws LuaException {
         requireDirectImport();
-        return importDirect(host, computer, Filter.opt(args, 0, DEFAULT_FLUID_COUNT), args.getString(1), args.get(2), cellSlot(args),
+        return importDirect(host, computer, Filter.opt(args, 0, DEFAULT_FLUID_COUNT), args.getString(1), args.get(2), cellSlot(args, 3),
                 Capabilities.Fluid.BLOCK, r -> AEFluidKey.of((FluidResource) r));
     }
 
@@ -555,8 +838,8 @@ public final class MeBridgeMethods implements GenericPeripheral {
     }
 
     /** The 1-based slot argument of the ToCell methods; checked against the drive's slot count later. */
-    private static int cellSlot(IArguments args) throws LuaException {
-        int slot = args.getInt(3);
+    private static int cellSlot(IArguments args, int i) throws LuaException {
+        int slot = args.getInt(i);
         if (slot < 1) throw new LuaException("slot must be 1 or more");
         return slot;
     }
@@ -639,12 +922,9 @@ public final class MeBridgeMethods implements GenericPeripheral {
         if (grid == null) return notConnected(0);
         ResourceHandler<R> handler = resolve(host, computer, target, cap);
         if (handler == null) return MethodResult.of(0, "INVENTORY_NOT_FOUND");
-        NetworkInfo.DriveLookup found = NetworkInfo.findDrive(grid, driveId);
+        NetworkInfo.DriveLookup found = findDrive(grid, driveId, slot);
         if (found.drive() == null) return MethodResult.of(0, found.status());
         IChestOrDrive drive = found.drive();
-        if (slot > drive.getCellCount()) {
-            throw new LuaException("slot must be between 1 and " + drive.getCellCount() + " for this drive");
-        }
         if (!drive.isPowered()) return MethodResult.of(0, "DRIVE_UNPOWERED");
         MEStorage dest;
         if (slot > 0) {
