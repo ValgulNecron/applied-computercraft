@@ -34,6 +34,8 @@ local CONFIG = {
   defrag = true,          -- automatic defrag on or off
   defragEvery = 300,      -- seconds between automatic defrag runs
   maxMovesPerRun = 64,    -- moves per defrag run, so a run never takes long
+  bigAt = nil,            -- items (mB for fluids) above which a resource belongs in the biggest cells;
+                          -- nil = a smallest cell's bytes per type slot (256k cell, 63 types: about 33k items)
 
   offload = false,        -- move items from the cells into drawers that hold them (set true once the relays run)
   drawers = true,         -- ask the drawer relays for their fill and show it on the dashboard
@@ -157,26 +159,51 @@ local defragStatus = { text = "idle", last = nil }
 -- Gathers each resource that sits in several cells into as few cells as
 -- possible: the cell holding the most of it takes from the one holding the
 -- least, until that one is empty or the target is full, and so on.
+-- Defrag also sorts by size when the network mixes cell sizes (per storage
+-- type): a resource bigger than bigAt goes to the biggest cells, so one big
+-- resource can fill a big cell by itself, and the many small ones go to the
+-- smaller cells, where they use up type slots instead of a big cell's.
+-- With one cell size it only gathers each resource into as few cells as it can.
+local function amountPerByte(cellType)
+  return cellType == "fluid" and 8000 or 8
+end
+
 local function defrag(onProgress)
   local ok, drives = pcall(me.getDrives)
   if not ok or not drives then return nil, "network not readable" end
 
-  local spread = {} -- "keyType|name" -> { name, keyType, cells = { "x,y,z#slot" -> entry } }
+  -- every cell, and per storage type the biggest and smallest cell size
+  local cellsById, sizes = {}, {} -- sizes[keyType] = { max, min, minTypes, apb }
+  local spread = {} -- "keyType|name" -> { name, keyType, total, cells = { id -> entry } }
   for _, d in ipairs(drives) do
     if d.powered then
       if not d.position then return nil, "drive positions hidden (exposeDrivePositions)" end
       for _, c in ipairs(d.cells) do
-        if c.keyType and (c.usedTypes or 0) > 0 then
-          local okc, contents = pcall(me.getCellContents, d.position, c.slot)
-          if okc and contents then
-            for _, s in ipairs(contents) do
-              local k = s.keyType .. "|" .. s.name
-              local r = spread[k]
-              if not r then r = { name = s.name, keyType = s.keyType, cells = {} }; spread[k] = r end
-              local id = ("%d,%d,%d#%d"):format(d.position.x, d.position.y, d.position.z, c.slot)
-              local e = r.cells[id]
-              if not e then e = { pos = d.position, slot = c.slot, amount = 0 }; r.cells[id] = e end
-              e.amount = e.amount + s.count
+        if c.keyType and c.totalBytes then
+          local id = ("%d,%d,%d#%d"):format(d.position.x, d.position.y, d.position.z, c.slot)
+          local cell = { id = id, pos = d.position, slot = c.slot, keyType = c.keyType,
+            totalBytes = c.totalBytes, usedBytes = c.usedBytes or 0,
+            totalTypes = c.totalTypes or 0, usedTypes = c.usedTypes or 0, bytesPerType = c.bytesPerType or 0 }
+          cellsById[id] = cell
+          local sz = sizes[c.keyType]
+          if not sz then
+            sz = { max = c.totalBytes, min = c.totalBytes, minTypes = cell.totalTypes, apb = amountPerByte(c.type) }
+            sizes[c.keyType] = sz
+          end
+          if c.totalBytes > sz.max then sz.max = c.totalBytes end
+          if c.totalBytes < sz.min then sz.min, sz.minTypes = c.totalBytes, cell.totalTypes end
+          if (c.usedTypes or 0) > 0 then
+            local okc, contents = pcall(me.getCellContents, d.position, c.slot)
+            if okc and contents then
+              for _, st in ipairs(contents) do
+                local k = st.keyType .. "|" .. st.name
+                local r = spread[k]
+                if not r then r = { name = st.name, keyType = st.keyType, total = 0, cells = {} }; spread[k] = r end
+                local e = r.cells[id]
+                if not e then e = { cell = cell, amount = 0 }; r.cells[id] = e end
+                e.amount = e.amount + st.count
+                r.total = r.total + st.count
+              end
             end
           end
         end
@@ -184,16 +211,62 @@ local function defrag(onProgress)
     end
   end
 
-  local work = {}
+  -- each resource gets an ordered list: best place first, worst last
+  local work, misplaced = {}, 0
   for _, r in pairs(spread) do
+    local sz = sizes[r.keyType]
+    local tiered = sz and sz.max > sz.min
+    local big = false
+    if tiered then
+      -- default: more than a smallest cell's share per type
+      local bigAt = CONFIG.bigAt or (sz.min / math.max(1, sz.minTypes)) * sz.apb
+      big = r.total > bigAt
+    end
+    local function right(cell) -- the cell size this resource belongs in
+      if not tiered then return true end
+      if big then return cell.totalBytes == sz.max end
+      return cell.totalBytes < sz.max
+    end
+    local good, bad = {}, {}
+    for _, e in pairs(r.cells) do
+      if right(e.cell) then good[#good + 1] = e else bad[#bad + 1] = e end
+    end
+    table.sort(good, function(a, b) return a.amount > b.amount end)
+    table.sort(bad, function(a, b) return a.amount > b.amount end)
     local list = {}
-    for _, e in pairs(r.cells) do list[#list + 1] = e end
-    if #list > 1 then
-      table.sort(list, function(a, b) return a.amount > b.amount end)
-      work[#work + 1] = { name = r.name, keyType = r.keyType, list = list }
+    for _, e in ipairs(good) do list[#list + 1] = e end
+    if tiered and #bad > 0 then
+      -- room for it in a cell of the right size: a few cells with a free type slot
+      local need = r.total / sz.apb
+      local extra = {}
+      for _, cell in pairs(cellsById) do
+        if cell.keyType == r.keyType and right(cell) and not r.cells[cell.id]
+           and cell.usedTypes < cell.totalTypes
+           and cell.totalBytes - cell.usedBytes - cell.bytesPerType > math.min(need, cell.totalBytes / 8) then
+          extra[#extra + 1] = cell
+        end
+      end
+      -- big ones: the emptiest cell first; small ones: the fullest that still fits, to pack them
+      table.sort(extra, function(a, b)
+        local fa, fb = a.totalBytes - a.usedBytes, b.totalBytes - b.usedBytes
+        if big then return fa > fb end
+        return a.usedTypes > b.usedTypes
+      end)
+      for n = 1, math.min(3, #extra) do list[#list + 1] = { cell = extra[n], amount = 0, empty = true } end
+      if #list > 0 then misplaced = misplaced + 1 end
+    end
+    for _, e in ipairs(bad) do list[#list + 1] = e end
+    local holders = #good + #bad
+    if holders > 1 or (tiered and #bad > 0 and #list > #bad) then
+      work[#work + 1] = { name = r.name, keyType = r.keyType, list = list, total = r.total, big = big }
     end
   end
-  if #work == 0 then return { spread = 0, merged = 0, moves = 0, moved = 0 } end
+  if #work == 0 then return { spread = 0, misplaced = 0, merged = 0, moves = 0, moved = 0 } end
+  -- big resources first, so they claim the big cells before small ones fill them
+  table.sort(work, function(a, b)
+    if a.big ~= b.big then return a.big end
+    return a.total > b.total
+  end)
 
   local moves, moved, merged = 0, 0, 0
   for _, w in ipairs(work) do
@@ -201,24 +274,32 @@ local function defrag(onProgress)
     local i, j = 1, #list
     while i < j and moves < CONFIG.maxMovesPerRun do
       local src, dst = list[j], list[i]
-      local okm, n = pcall(me.moveBetweenCells,
-        { name = w.name, keyType = w.keyType, count = src.amount },
-        src.pos, src.slot, dst.pos, dst.slot)
-      moves = moves + 1
-      n = (okm and n) or 0
-      moved = moved + n
-      src.amount = src.amount - n
       if src.amount <= 0 then
-        j = j - 1
-        merged = merged + 1
+        j = j - 1 -- a cell with room, not holding any: nothing to take from it
       else
-        i = i + 1 -- target full (or the move failed): try the next target
+        local okm, n = pcall(me.moveBetweenCells,
+          { name = w.name, keyType = w.keyType, count = src.amount },
+          src.cell.pos, src.cell.slot, dst.cell.pos, dst.cell.slot)
+        moves = moves + 1
+        n = (okm and n) or 0
+        moved = moved + n
+        src.amount = src.amount - n
+        if n > 0 and dst.amount == 0 then dst.cell.usedTypes = dst.cell.usedTypes + 1 end
+        dst.amount = dst.amount + n
+        dst.cell.usedBytes = dst.cell.usedBytes + n / (sizes[w.keyType] and sizes[w.keyType].apb or 8)
+        if src.amount <= 0 then
+          src.cell.usedTypes = math.max(0, src.cell.usedTypes - 1)
+          j = j - 1
+          merged = merged + 1
+        else
+          i = i + 1 -- target full (or the move failed): try the next target
+        end
+        if onProgress and moves % 8 == 0 then onProgress(moves) end
       end
-      if onProgress and moves % 8 == 0 then onProgress(moves) end
     end
     if moves >= CONFIG.maxMovesPerRun then break end
   end
-  return { spread = #work, merged = merged, moves = moves, moved = moved }
+  return { spread = #work, misplaced = misplaced, merged = merged, moves = moves, moved = moved }
 end
 
 -- ---------------------------------------------------------------- offload
@@ -403,7 +484,7 @@ local function runDefrag()
   local result, err = defrag()
   if result then
     -- spread = resources found in more than one cell; one run makes at most maxMovesPerRun moves
-    defragStatus.last = result.spread == 0 and "clean" or ("%d moves, %d spread"):format(result.moves, result.spread)
+    defragStatus.last = result.spread == 0 and "clean" or ("%d moves, %d to do"):format(result.moves, result.spread)
   else
     defragStatus.last = tostring(err)
   end
