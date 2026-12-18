@@ -15,11 +15,14 @@
 -- to the drawers, normally an ME Interface of the network the drawers are on.
 -- That interface must not touch any block of the drives' network (adjacent
 -- AE2 blocks join their networks). On the drawers' network, give the storage
--- buses on the drawer controllers the highest priority.
+-- buses on the drawer controllers the highest priority. With a mod version that
+-- has exportToNetwork, the items go straight into that network's storage
+-- instead of through the interface's few slots, so a run is not held up there.
 --
 -- Needs a mod version with getCellContents and moveBetweenCells, and these
 -- server settings (all on by default): allowNetworkInfo, allowCellMove,
--- allowExport and exposeDrivePositions.
+-- allowExport and exposeDrivePositions (and allowNetworkTransfer for fast
+-- offload).
 
 local CONFIG = {
   bridgeSide = "left",    -- the AE2 block of the drives' network; falls back to peripheral.find
@@ -282,6 +285,27 @@ local function cellItems()
   return amounts
 end
 
+-- Moves up to want of name into offloadTarget. Prefers exportToNetwork, which puts things
+-- straight into the storage of the network behind offloadTarget (no buffer to wait for);
+-- falls back to exportItem when the mod has no exportToNetwork, the server turned it off,
+-- or offloadTarget is not an AE2 block (a chest, say).
+local direct = me.exportToNetwork ~= nil
+local function exportOne(name, want)
+  if direct then
+    local ok, n, status = pcall(me.exportToNetwork, { name = name, count = want }, CONFIG.offloadTarget)
+    if not ok or status == "NETWORK_NOT_FOUND" then
+      direct = false -- turned off, or not an AE2 block: use exportItem from now on
+    elseif status == "SAME_NETWORK" then
+      error("offloadTarget is on the drives' network", 0)
+    elseif status == "TARGET_NOT_CONNECTED" then
+      error("offloadTarget's network is not powered", 0)
+    else
+      return n, status
+    end
+  end
+  return me.exportItem({ name = name, count = want }, CONFIG.offloadTarget)
+end
+
 local function offload(onProgress)
   local free, answered = drawerSpace()
   if answered == 0 then return nil, "no relay answered" .. (#CONFIG.relayIds > 0 and " (check relayIds)" or "") end
@@ -292,7 +316,7 @@ local function offload(onProgress)
     local want = math.min(have, free[name] or 0)
     local movedThis, fullTries = 0, 0
     while want > 0 and calls < CONFIG.maxExportsPerRun do
-      local ok, n, status = pcall(me.exportItem, { name = name, count = want }, CONFIG.offloadTarget)
+      local ok, n, status = pcall(exportOne, name, want)
       calls = calls + 1
       if not ok then return nil, tostring(n) end
       if status == "INVENTORY_NOT_FOUND" then return nil, "offloadTarget not found" end

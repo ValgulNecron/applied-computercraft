@@ -11,6 +11,7 @@ final class Config {
     static final ModConfigSpec.BooleanValue ALLOW_IMPORT;
     static final ModConfigSpec.BooleanValue ALLOW_DIRECT_IMPORT;
     static final ModConfigSpec.BooleanValue ALLOW_CELL_MOVE;
+    static final ModConfigSpec.BooleanValue ALLOW_NETWORK_TRANSFER;
     static final ModConfigSpec.BooleanValue ALLOW_CRAFTING;
     static final ModConfigSpec.BooleanValue ALLOW_CANCEL;
     static final ModConfigSpec.BooleanValue ALLOW_ON_CABLES;
@@ -33,6 +34,9 @@ final class Config {
         ALLOW_CELL_MOVE = b.comment("Allow moveBetweenCells (moving things from one cell straight into another, inside the network).",
                         "Separate from allowDirectImport: it also places things in a chosen cell, but only things already in the network.")
                 .define("allowCellMove", true);
+        ALLOW_NETWORK_TRANSFER = b.comment("Allow exportToNetwork (moving things out of the ME network straight into another AE2 network",
+                        "through one of its blocks next to the computer). Needs allowExport too.")
+                .define("allowNetworkTransfer", true);
         ALLOW_CRAFTING = b.comment("Allow craftItem/craftFluid.")
                 .define("allowCrafting", true);
         ALLOW_CANCEL = b.comment("Allow cancelCraftingTasks.")

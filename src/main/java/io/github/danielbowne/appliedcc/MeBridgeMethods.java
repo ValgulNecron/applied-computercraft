@@ -622,6 +622,102 @@ public final class MeBridgeMethods implements GenericPeripheral {
         return MethodResult.of(moved);
     }
 
+    /**
+     * exportToNetwork(filter, target) -> amount moved. Moves what matches the filter out of this
+     * network and straight into the storage of another AE2 network, through one of its blocks next
+     * to the computer (an ME Interface, say). No buffer in between: the other network stores it at
+     * once, by its own priorities. Each resource is extracted here, inserted there, and any
+     * shortfall comes back into this network in a finally.
+     */
+    @LuaFunction(mainThread = true)
+    public MethodResult exportToNetwork(IInWorldGridNodeHost host, IComputerAccess computer, IArguments args) throws LuaException {
+        Config.require(Config.ALLOW_EXPORT, "Exporting");
+        Config.require(Config.ALLOW_NETWORK_TRANSFER, "Moving to another network");
+        Filter f = Filter.req(args, 0, DEFAULT_ITEM_COUNT);
+        String target = args.getString(1);
+        IGrid grid = grid(host);
+        if (grid == null) return notConnected(0);
+        IInWorldGridNodeHost other = resolveGridHost(host, computer, target);
+        if (other == null) return MethodResult.of(0, "NETWORK_NOT_FOUND");
+        IGridNode otherNode = node(other);
+        IGrid otherGrid;
+        try {
+            otherGrid = otherNode != null && otherNode.hasGridBooted() && otherNode.isActive() ? otherNode.getGrid() : null;
+        } catch (IllegalStateException destroyed) {
+            otherGrid = null;
+        }
+        if (otherGrid == null) return MethodResult.of(0, "TARGET_NOT_CONNECTED");
+        if (otherGrid == grid) return MethodResult.of(0, "SAME_NETWORK");
+
+        MEStorage here = grid.getStorageService().getInventory();
+        MEStorage there = otherGrid.getStorageService().getInventory();
+        IActionSource as = IActionSource.ofMachine(() -> node(host));
+        IActionSource otherAs = IActionSource.ofMachine(() -> node(other));
+
+        long remaining = f.count;
+        long moved = 0;
+        try {
+            List<AEKey> keys = new ArrayList<>();
+            for (var e : grid.getStorageService().getCachedInventory()) {
+                if (e.getLongValue() > 0 && f.matches(e.getKey())) keys.add(e.getKey());
+            }
+            if (keys.isEmpty()) return MethodResult.of(0, "NOT_FOUND");
+            boolean anyRoom = false;
+            for (AEKey key : keys) {
+                if (remaining <= 0) break;
+                long avail = here.extract(key, remaining, Actionable.SIMULATE, as);
+                if (avail <= 0) continue;
+                long fits = there.insert(key, avail, Actionable.SIMULATE, otherAs);
+                if (fits <= 0) continue;
+                anyRoom = true;
+                long taken = here.extract(key, fits, Actionable.MODULATE, as);
+                if (taken <= 0) continue;
+                long put = 0;
+                try {
+                    put = there.insert(key, taken, Actionable.MODULATE, otherAs);
+                } finally {
+                    // runs for any Throwable too; a throw counts as nothing taken, so it may
+                    // duplicate but never lose (logged below)
+                    long left = taken - put;
+                    if (left > 0) {
+                        long back = 0;
+                        try {
+                            back = here.insert(key, left, Actionable.MODULATE, as);
+                        } catch (RuntimeException e) {
+                            LOG.warn("exportToNetwork: returning {} x {} failed", left, key.getId(), e);
+                        }
+                        if (back < left) LOG.warn("exportToNetwork: {} x {} could not be returned and was lost", left - back, key.getId());
+                    }
+                }
+                moved += put;
+                remaining -= put;
+            }
+            if (moved == 0 && !anyRoom) return MethodResult.of(0, "TARGET_FULL");
+        } catch (RuntimeException e) {
+            LOG.warn("exportToNetwork: storage threw after {} moved; a part of the failed move may now exist twice", moved, e);
+            return MethodResult.of(moved, "ERROR: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
+        }
+        return MethodResult.of(moved);
+    }
+
+    /** The AE2 block named by target: a direction from this block, or a peripheral the computer sees. */
+    private static IInWorldGridNodeHost resolveGridHost(IInWorldGridNodeHost host, IComputerAccess computer, String target) {
+        String t = target.toLowerCase(Locale.ROOT);
+        Direction dir = switch (t) {
+            case "top" -> Direction.UP;
+            case "bottom" -> Direction.DOWN;
+            default -> Direction.byName(t);
+        };
+        BlockEntity found = null;
+        if (dir != null && host instanceof BlockEntity be && be.getLevel() != null) {
+            found = be.getLevel().getBlockEntity(be.getBlockPos().relative(dir));
+        } else {
+            IPeripheral p = computer.getAvailablePeripheral(target);
+            if (p != null && p.getTarget() instanceof BlockEntity be) found = be;
+        }
+        return found instanceof IInWorldGridNodeHost h ? h : null;
+    }
+
     /** How much of key the storage holds, or -1 if it cannot be read. */
     private static long amountIn(MEStorage storage, AEKey key) {
         try {
