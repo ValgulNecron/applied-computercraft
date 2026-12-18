@@ -580,13 +580,17 @@ public final class MeBridgeMethods implements GenericPeripheral {
             for (var e : src.getAvailableStacks()) {
                 if (e.getLongValue() > 0 && f.matches(e.getKey())) keys.add(e.getKey());
             }
+            if (keys.isEmpty()) return MethodResult.of(0, "NOT_FOUND");
+            boolean anyAvail = false, anyRoom = false;
             for (AEKey key : keys) {
                 if (remaining <= 0) break;
                 long avail = src.extract(key, remaining, Actionable.SIMULATE, as);
                 if (avail <= 0) continue;
+                anyAvail = true;
                 long fits = dst.insert(key, avail, Actionable.SIMULATE, as);
                 if (fits <= 0) continue;
-                long taken = src.extract(key, fits, Actionable.MODULATE, as);
+                anyRoom = true;
+                long taken = extractOrWarn("moveBetweenCells", src, key, fits, as);
                 if (taken <= 0) continue;
                 // If the insert throws, the destination may already have kept part of it:
                 // measure what it really took, so only the rest goes back to the source.
@@ -604,6 +608,7 @@ public final class MeBridgeMethods implements GenericPeripheral {
                     } else {
                         put = Math.max(0, Math.min(taken, after - before));
                     }
+                    moved += put; // what did move, so the ERROR return reports it
                     throw e;
                 } finally {
                     // runs for any Throwable, so an Error from a cell still hands back or logs
@@ -613,6 +618,7 @@ public final class MeBridgeMethods implements GenericPeripheral {
                 moved += put;
                 remaining -= put;
             }
+            if (moved == 0) return MethodResult.of(0, !anyAvail ? "NOT_FOUND" : !anyRoom ? "TARGET_FULL" : "NOTHING_MOVED");
         } catch (RuntimeException e) {
             // A broken (add-on) cell: the shortfall of the move it broke was handed back by the
             // finally above; report what did move, with a status, instead of a raw Java error.
@@ -639,6 +645,8 @@ public final class MeBridgeMethods implements GenericPeripheral {
         if (grid == null) return notConnected(0);
         IInWorldGridNodeHost other = resolveGridHost(host, computer, target);
         if (other == null) return MethodResult.of(0, "NETWORK_NOT_FOUND");
+        // the same rule as for the bridge itself: with allowOnCables off, only full AE2 blocks
+        if (other instanceof IPartHost && !Config.ALLOW_ON_CABLES.get()) return MethodResult.of(0, "TARGET_NOT_ALLOWED");
         IGridNode otherNode = node(other);
         IGrid otherGrid;
         try {
@@ -662,22 +670,39 @@ public final class MeBridgeMethods implements GenericPeripheral {
                 if (e.getLongValue() > 0 && f.matches(e.getKey())) keys.add(e.getKey());
             }
             if (keys.isEmpty()) return MethodResult.of(0, "NOT_FOUND");
-            boolean anyRoom = false;
+            boolean anyAvail = false, anyRoom = false;
             for (AEKey key : keys) {
                 if (remaining <= 0) break;
                 long avail = here.extract(key, remaining, Actionable.SIMULATE, as);
                 if (avail <= 0) continue;
+                anyAvail = true;
                 long fits = there.insert(key, avail, Actionable.SIMULATE, otherAs);
                 if (fits <= 0) continue;
                 anyRoom = true;
-                long taken = here.extract(key, fits, Actionable.MODULATE, as);
+                long taken = extractOrWarn("exportToNetwork", here, key, fits, as);
                 if (taken <= 0) continue;
+                // If the insert throws, the other network may already have kept part of it:
+                // measure what it really took, so only the rest comes back.
+                long before = extractable(there, key, otherAs);
                 long put = 0;
+                boolean done = false, measured = false;
                 try {
                     put = there.insert(key, taken, Actionable.MODULATE, otherAs);
+                    done = true;
+                } catch (RuntimeException e) {
+                    long after = extractable(there, key, otherAs);
+                    if (before >= 0 && after >= 0) {
+                        put = Math.max(0, Math.min(taken, after - before));
+                        measured = true;
+                    }
+                    moved += put;
+                    throw e;
                 } finally {
-                    // runs for any Throwable too; a throw counts as nothing taken, so it may
-                    // duplicate but never lose (logged below)
+                    if (!done && !measured) {
+                        // could not tell what the other network kept: hand all of it back,
+                        // which can duplicate but never lose
+                        LOG.warn("exportToNetwork: the other network threw; up to {} x {} may now exist twice", taken, key.getId());
+                    }
                     long left = taken - put;
                     if (left > 0) {
                         long back = 0;
@@ -692,9 +717,9 @@ public final class MeBridgeMethods implements GenericPeripheral {
                 moved += put;
                 remaining -= put;
             }
-            if (moved == 0 && !anyRoom) return MethodResult.of(0, "TARGET_FULL");
+            if (moved == 0) return MethodResult.of(0, !anyAvail ? "NOT_FOUND" : !anyRoom ? "TARGET_FULL" : "NOTHING_MOVED");
         } catch (RuntimeException e) {
-            LOG.warn("exportToNetwork: storage threw after {} moved; a part of the failed move may now exist twice", moved, e);
+            LOG.warn("exportToNetwork: storage threw after {} moved", moved, e);
             return MethodResult.of(moved, "ERROR: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
         }
         return MethodResult.of(moved);
@@ -716,6 +741,25 @@ public final class MeBridgeMethods implements GenericPeripheral {
             if (p != null && p.getTarget() instanceof BlockEntity be) found = be;
         }
         return found instanceof IInWorldGridNodeHost h ? h : null;
+    }
+
+    /** A MODULATE extract that, if it throws, logs what may have gone before rethrowing. */
+    private static long extractOrWarn(String what, MEStorage from, AEKey key, long amount, IActionSource as) {
+        try {
+            return from.extract(key, amount, Actionable.MODULATE, as);
+        } catch (RuntimeException e) {
+            LOG.warn("{}: taking {} x {} threw; part of it may be lost", what, amount, key.getId());
+            throw e;
+        }
+    }
+
+    /** How much of key a whole network would give up, or -1 if it cannot be read. */
+    private static long extractable(MEStorage storage, AEKey key, IActionSource as) {
+        try {
+            return storage.extract(key, Long.MAX_VALUE, Actionable.SIMULATE, as);
+        } catch (RuntimeException e) {
+            return -1;
+        }
     }
 
     /** How much of key the storage holds, or -1 if it cannot be read. */

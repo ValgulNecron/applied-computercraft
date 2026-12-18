@@ -374,7 +374,7 @@ local direct = me.exportToNetwork ~= nil
 local function exportOne(name, want)
   if direct then
     local ok, n, status = pcall(me.exportToNetwork, { name = name, count = want }, CONFIG.offloadTarget)
-    if not ok or status == "NETWORK_NOT_FOUND" then
+    if not ok or status == "NETWORK_NOT_FOUND" or status == "TARGET_NOT_ALLOWED" then
       direct = false -- turned off, or not an AE2 block: use exportItem from now on
     elseif status == "SAME_NETWORK" then
       error("offloadTarget is on the drives' network", 0)
